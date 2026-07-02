@@ -291,9 +291,12 @@ class MessagesViewModel: ObservableObject {
             let handleIds = contact.handleIds
             let placeholders = handleIds.map { _ in "?" }.joined(separator: ", ")
 
+            // Only request the custom-tapback emoji column when this schema has it.
+            let hasEmojiColumn = self.hasAssociatedMessageEmojiColumn(db)
+            let emojiColumn = hasEmojiColumn ? ", m.associated_message_emoji" : ""
             let query = """
                 SELECT DISTINCT m.ROWID, m.text, m.date, m.is_from_me, m.cache_has_attachments, m.attributedBody,
-                    m.associated_message_type, m.group_action_type
+                    m.associated_message_type, m.group_action_type\(emojiColumn)
                 FROM message m
                 JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
                 JOIN chat c ON cmj.chat_id = c.ROWID
@@ -327,6 +330,7 @@ class MessagesViewModel: ObservableObject {
                     sqlite3_column_int(statement, 6) : nil
                 let groupActionType = sqlite3_column_type(statement, 7) != SQLITE_NULL ?
                     sqlite3_column_int(statement, 7) : nil
+                let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 8) : nil
 
                 // Skip removed reactions (3000-3005)
                 if let type = associatedType, type >= 3000 && type < 3006 {
@@ -358,7 +362,8 @@ class MessagesViewModel: ObservableObject {
                 text = self.formatMessageWithMetadata(
                     text: text,
                     associatedType: associatedType,
-                    groupActionType: groupActionType
+                    groupActionType: groupActionType,
+                    reactionEmoji: reactionEmoji
                 )
 
                 // Sanitize text
@@ -433,10 +438,13 @@ class MessagesViewModel: ObservableObject {
                 senderCache[participant.handleId] = (participant.identifier, participant.displayName)
             }
 
+            // Only request the custom-tapback emoji column when this schema has it.
+            let hasEmojiColumn = self.hasAssociatedMessageEmojiColumn(db)
+            let emojiColumn = hasEmojiColumn ? ", m.associated_message_emoji" : ""
             let query = """
                 SELECT DISTINCT m.ROWID, m.text, m.date, m.is_from_me, m.cache_has_attachments,
                        m.attributedBody, m.handle_id, h.id as sender_identifier,
-                       m.associated_message_type, m.group_action_type
+                       m.associated_message_type, m.group_action_type\(emojiColumn)
                 FROM message m
                 JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
                 JOIN chat c ON cmj.chat_id = c.ROWID
@@ -467,6 +475,7 @@ class MessagesViewModel: ObservableObject {
                     sqlite3_column_int(statement, 8) : nil
                 let groupActionType = sqlite3_column_type(statement, 9) != SQLITE_NULL ?
                     sqlite3_column_int(statement, 9) : nil
+                let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 10) : nil
 
                 // Skip removed reactions (3000-3005)
                 if let type = associatedType, type >= 3000 && type < 3006 {
@@ -498,7 +507,8 @@ class MessagesViewModel: ObservableObject {
                 text = self.formatMessageWithMetadata(
                     text: text,
                     associatedType: associatedType,
-                    groupActionType: groupActionType
+                    groupActionType: groupActionType,
+                    reactionEmoji: reactionEmoji
                 )
 
                 // Sanitize text
@@ -611,9 +621,12 @@ class MessagesViewModel: ObservableObject {
             let handleIds = contact.handleIds
             let placeholders = handleIds.map { _ in "?" }.joined(separator: ", ")
 
+            // Only request the custom-tapback emoji column when this schema has it.
+            let hasEmojiColumn = self.hasAssociatedMessageEmojiColumn(db)
+            let emojiColumn = hasEmojiColumn ? ", m.associated_message_emoji" : ""
             let query = """
                 SELECT DISTINCT m.ROWID, m.text, m.date, m.is_from_me, m.cache_has_attachments, m.attributedBody,
-                    m.associated_message_type, m.group_action_type
+                    m.associated_message_type, m.group_action_type\(emojiColumn)
                 FROM message m
                 JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
                 JOIN chat c ON cmj.chat_id = c.ROWID
@@ -656,6 +669,7 @@ class MessagesViewModel: ObservableObject {
                     sqlite3_column_int(statement, 6) : nil
                 let groupActionType = sqlite3_column_type(statement, 7) != SQLITE_NULL ?
                     sqlite3_column_int(statement, 7) : nil
+                let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 8) : nil
 
                 // Skip removed reactions (3000-3005)
                 if let type = associatedType, type >= 3000 && type < 3006 {
@@ -681,7 +695,8 @@ class MessagesViewModel: ObservableObject {
                 text = self.formatMessageWithMetadata(
                     text: text,
                     associatedType: associatedType,
-                    groupActionType: groupActionType
+                    groupActionType: groupActionType,
+                    reactionEmoji: reactionEmoji
                 )
 
                 // Sanitize text
@@ -782,10 +797,13 @@ class MessagesViewModel: ObservableObject {
             let startTimestamp = startDate.timeIntervalSince(appleEpoch) * 1_000_000_000
             let endTimestamp = endDate.timeIntervalSince(appleEpoch) * 1_000_000_000
 
+            // Only request the custom-tapback emoji column when this schema has it.
+            let hasEmojiColumn = self.hasAssociatedMessageEmojiColumn(db)
+            let emojiColumn = hasEmojiColumn ? ", m.associated_message_emoji" : ""
             let query = """
                 SELECT DISTINCT m.ROWID, m.text, m.date, m.is_from_me, m.cache_has_attachments,
                        m.attributedBody, m.handle_id, h.id as sender_identifier,
-                       m.associated_message_type, m.group_action_type
+                       m.associated_message_type, m.group_action_type\(emojiColumn)
                 FROM message m
                 JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
                 JOIN chat c ON cmj.chat_id = c.ROWID
@@ -823,6 +841,7 @@ class MessagesViewModel: ObservableObject {
                     sqlite3_column_int(statement, 8) : nil
                 let groupActionType = sqlite3_column_type(statement, 9) != SQLITE_NULL ?
                     sqlite3_column_int(statement, 9) : nil
+                let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 10) : nil
 
                 // Skip removed reactions (3000-3005)
                 if let type = associatedType, type >= 3000 && type < 3006 {
@@ -854,7 +873,8 @@ class MessagesViewModel: ObservableObject {
                 text = self.formatMessageWithMetadata(
                     text: text,
                     associatedType: associatedType,
-                    groupActionType: groupActionType
+                    groupActionType: groupActionType,
+                    reactionEmoji: reactionEmoji
                 )
 
                 // Sanitize text
@@ -988,11 +1008,51 @@ class MessagesViewModel: ObservableObject {
         return mapping
     }
 
+    // MARK: - SQLite Column Helpers
+
+    /// Returns the TEXT value at `column`, or nil if the value is NULL or empty.
+    private func columnString(_ statement: OpaquePointer?, _ column: Int32) -> String? {
+        guard sqlite3_column_type(statement, column) != SQLITE_NULL,
+              let ptr = sqlite3_column_text(statement, column) else { return nil }
+        let value = String(cString: ptr)
+        return value.isEmpty ? nil : value
+    }
+
+    /// Detects whether `message.associated_message_emoji` exists in this database.
+    ///
+    /// Custom-emoji / sticker tapbacks (associated_message_type 2006+) store their
+    /// glyph in this column, added to the Messages schema in macOS 13. Older
+    /// databases lack it, and SELECTing a missing column makes `sqlite3_prepare_v2`
+    /// fail — which would silently return zero messages. We probe the schema once
+    /// per query so the column is only requested when it is actually present.
+    private func hasAssociatedMessageEmojiColumn(_ db: OpaquePointer?) -> Bool {
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(message)", -1, &statement, nil) == SQLITE_OK else {
+            return false
+        }
+        while sqlite3_step(statement) == SQLITE_ROW {
+            // Column 1 of table_info is the column name.
+            if let namePtr = sqlite3_column_text(statement, 1),
+               String(cString: namePtr) == "associated_message_emoji" {
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - Message Metadata Formatting
 
-    private func formatMessageWithMetadata(text: String, associatedType: Int32?, groupActionType: Int32?) -> String {
-        // Handle reaction messages (2000-2005)
+    private func formatMessageWithMetadata(text: String, associatedType: Int32?, groupActionType: Int32?, reactionEmoji: String?) -> String {
+        // Handle reaction messages (2000-2006+)
         if let type = associatedType, type >= 2000 && type < 3000 {
+            // Custom-emoji / sticker tapbacks (2006 and up) carry the sender's own
+            // glyph rather than one of the six built-in reactions, so they need
+            // dedicated handling instead of the fixed emoji/verb table.
+            if type >= 2006 {
+                return customTapbackText(reactionEmoji: reactionEmoji, text: text)
+            }
+
             let (emoji, verb) = reactionEmojiAndVerb(for: type)
 
             // Extract quoted message if present
@@ -1024,8 +1084,60 @@ class MessagesViewModel: ObservableObject {
         case 2003: return ("😂", "Laughed at")
         case 2004: return ("‼️", "Emphasized")
         case 2005: return ("❓", "Questioned")
-        default: return ("💬", "Reacted to")  // Custom emoji/sticker tapbacks (2006+)
+        default: return ("💬", "Reacted to")  // Safety net; 2006+ is handled before this call
         }
+    }
+
+    /// Renders a custom-emoji or sticker tapback (associated_message_type 2006 and up).
+    ///
+    /// Unlike the six built-in tapbacks, these carry the sender's chosen glyph, which
+    /// arrives one of two ways:
+    ///   - `reactionEmoji`: the value of the `associated_message_emoji` column, when
+    ///     the schema has it (preferred — reliable and locale-independent), or nil.
+    ///   - `text`: a localized summary that embeds the glyph, e.g. `Reacted 😀 to "great news"`.
+    ///
+    /// - Returns: a line consistent with the standard tapbacks, e.g. `😀 Reacted: "great news"`.
+    private func customTapbackText(reactionEmoji: String?, text: String) -> String {
+        // Prefer the exact glyph from the associated_message_emoji column; if this
+        // schema lacks it, recover the emoji from the localized summary; if even that
+        // fails, fall back to a generic marker so the line is never empty.
+        let emoji = reactionEmoji ?? firstEmoji(in: text) ?? "💬"
+
+        // Localized summaries read like: Reacted 😀 to "great news".
+        // Strip the "Reacted … to " wrapper so only the quoted message remains, and
+        // render it consistently with the built-in tapbacks (e.g. 😀 Reacted: "…").
+        if text.hasPrefix("Reacted "), let separator = text.range(of: " to ") {
+            let quoted = String(text[separator.upperBound...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !quoted.isEmpty {
+                return "\(emoji) Reacted: \(quoted)"
+            }
+        }
+
+        // Non-English or unrecognized summary: keep the emoji. Only append the text
+        // when it carries something beyond the glyph we already show.
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == emoji {
+            return "\(emoji) Reacted to this message"
+        }
+        return "\(emoji) Reacted: \(trimmed)"
+    }
+
+    /// Returns the first emoji grapheme in `text`, or nil if there is none.
+    /// Used to recover a custom-tapback glyph from a localized summary when the
+    /// `associated_message_emoji` column is unavailable.
+    private func firstEmoji(in text: String) -> String? {
+        for char in text {
+            let scalars = char.unicodeScalars
+            // Full-color emoji default to emoji presentation; text-default symbols
+            // (❤️, ‼️) become emoji via the U+FE0F variation selector. Match both,
+            // but not bare ASCII digits/# which report isEmoji without presentation.
+            let isEmoji = scalars.contains { $0.properties.isEmojiPresentation }
+                || (scalars.contains { $0.value == 0xFE0F }
+                    && scalars.contains { $0.properties.isEmoji })
+            if isEmoji { return String(char) }
+        }
+        return nil
     }
 
     // MARK: - AttributedBody Text Extraction
