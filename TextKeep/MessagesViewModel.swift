@@ -332,8 +332,8 @@ class MessagesViewModel: ObservableObject {
                     sqlite3_column_int(statement, 7) : nil
                 let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 8) : nil
 
-                // Skip removed reactions (3000-3005)
-                if let type = associatedType, type >= 3000 && type < 3006 {
+                // Skip removed reactions (3000-3999, e.g. 3006 = removed custom-emoji tapback)
+                if let type = associatedType, type >= 3000 && type < 4000 {
                     continue
                 }
 
@@ -477,8 +477,8 @@ class MessagesViewModel: ObservableObject {
                     sqlite3_column_int(statement, 9) : nil
                 let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 10) : nil
 
-                // Skip removed reactions (3000-3005)
-                if let type = associatedType, type >= 3000 && type < 3006 {
+                // Skip removed reactions (3000-3999, e.g. 3006 = removed custom-emoji tapback)
+                if let type = associatedType, type >= 3000 && type < 4000 {
                     continue
                 }
 
@@ -671,8 +671,8 @@ class MessagesViewModel: ObservableObject {
                     sqlite3_column_int(statement, 7) : nil
                 let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 8) : nil
 
-                // Skip removed reactions (3000-3005)
-                if let type = associatedType, type >= 3000 && type < 3006 {
+                // Skip removed reactions (3000-3999, e.g. 3006 = removed custom-emoji tapback)
+                if let type = associatedType, type >= 3000 && type < 4000 {
                     continue
                 }
 
@@ -843,8 +843,8 @@ class MessagesViewModel: ObservableObject {
                     sqlite3_column_int(statement, 9) : nil
                 let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 10) : nil
 
-                // Skip removed reactions (3000-3005)
-                if let type = associatedType, type >= 3000 && type < 3006 {
+                // Skip removed reactions (3000-3999, e.g. 3006 = removed custom-emoji tapback)
+                if let type = associatedType, type >= 3000 && type < 4000 {
                     continue
                 }
 
