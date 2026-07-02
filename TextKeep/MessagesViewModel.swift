@@ -994,11 +994,11 @@ class MessagesViewModel: ObservableObject {
             let (emoji, verb) = reactionEmojiAndVerb(for: type)
 
             // Extract quoted message if present
-            if text.hasPrefix("Loved ") || text.hasPrefix("Liked ") ||
-               text.hasPrefix("Disliked ") || text.hasPrefix("Laughed at ") ||
-               text.hasPrefix("Emphasized ") || text.hasPrefix("Questioned ") {
+            let verbPrefixes = ["Loved ", "Liked ", "Disliked ", "Laughed at ",
+                                "Emphasized ", "Questioned "]
+            if let matchedPrefix = verbPrefixes.first(where: { text.hasPrefix($0) }) {
                 // Remove the verb prefix, keep the quoted message
-                let quotedPart = text.components(separatedBy: " ").dropFirst().joined(separator: " ")
+                let quotedPart = String(text.dropFirst(matchedPrefix.count))
                 return "\(emoji) \(verb): \(quotedPart)"
             }
 
@@ -1022,8 +1022,7 @@ class MessagesViewModel: ObservableObject {
         case 2003: return ("😂", "Laughed at")
         case 2004: return ("‼️", "Emphasized")
         case 2005: return ("❓", "Questioned")
-        case 3000...3005: return ("", "Removed reaction")  // Skip in export
-        default: return ("", "")
+        default: return ("💬", "Reacted to")  // Custom emoji/sticker tapbacks (2006+)
         }
     }
 
