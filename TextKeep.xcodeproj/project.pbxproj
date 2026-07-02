@@ -26,6 +26,11 @@
 		A11111110000000000000040 /* UpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000040 /* UpdateChecker.swift */; };
 		A11111110000000000000041 /* Bundle+Version.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000041 /* Bundle+Version.swift */; };
 		FE8B85232F2D7E4300193028 /* MockPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE8B85222F2D7E4300193028 /* MockPreview.swift */; };
+		A11111110000000000000050 /* ReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000050 /* ReadState.swift */; };
+		A11111110000000000000051 /* MessageDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000051 /* MessageDatabase.swift */; };
+		A11111110000000000000052 /* MessagesWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000052 /* MessagesWatcher.swift */; };
+		A11111110000000000000053 /* MessagesViewModel+LiveToday.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000053 /* MessagesViewModel+LiveToday.swift */; };
+		A11111110000000000000054 /* TodayThreadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000054 /* TodayThreadView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -48,6 +53,11 @@
 		A10000000000000000000031 /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
 		A10000000000000000000040 /* UpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateChecker.swift; sourceTree = "<group>"; };
 		A10000000000000000000041 /* Bundle+Version.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Bundle+Version.swift"; sourceTree = "<group>"; };
+		A10000000000000000000050 /* ReadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadState.swift; sourceTree = "<group>"; };
+		A10000000000000000000051 /* MessageDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageDatabase.swift; sourceTree = "<group>"; };
+		A10000000000000000000052 /* MessagesWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessagesWatcher.swift; sourceTree = "<group>"; };
+		A10000000000000000000053 /* MessagesViewModel+LiveToday.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MessagesViewModel+LiveToday.swift"; sourceTree = "<group>"; };
+		A10000000000000000000054 /* TodayThreadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayThreadView.swift; sourceTree = "<group>"; };
 		A10000000000000000000100 /* TextKeep.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TextKeep.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		FE8B85222F2D7E4300193028 /* MockPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockPreview.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -85,6 +95,11 @@
 				A10000000000000000000031 /* AboutView.swift */,
 				A10000000000000000000003 /* Models.swift */,
 				A10000000000000000000004 /* MessagesViewModel.swift */,
+				A10000000000000000000053 /* MessagesViewModel+LiveToday.swift */,
+				A10000000000000000000050 /* ReadState.swift */,
+				A10000000000000000000051 /* MessageDatabase.swift */,
+				A10000000000000000000052 /* MessagesWatcher.swift */,
+				A10000000000000000000054 /* TodayThreadView.swift */,
 				A10000000000000000000040 /* UpdateChecker.swift */,
 				A10000000000000000000007 /* ContactsService.swift */,
 				A13333330000000000000006 /* Extensions */,
@@ -214,6 +229,11 @@
 				A11111110000000000000031 /* AboutView.swift in Sources */,
 				A11111110000000000000003 /* Models.swift in Sources */,
 				A11111110000000000000004 /* MessagesViewModel.swift in Sources */,
+				A11111110000000000000053 /* MessagesViewModel+LiveToday.swift in Sources */,
+				A11111110000000000000050 /* ReadState.swift in Sources */,
+				A11111110000000000000051 /* MessageDatabase.swift in Sources */,
+				A11111110000000000000052 /* MessagesWatcher.swift in Sources */,
+				A11111110000000000000054 /* TodayThreadView.swift in Sources */,
 				A11111110000000000000040 /* UpdateChecker.swift in Sources */,
 				A11111110000000000000041 /* Bundle+Version.swift in Sources */,
 				A11111110000000000000006 /* ContactsService.swift in Sources */,

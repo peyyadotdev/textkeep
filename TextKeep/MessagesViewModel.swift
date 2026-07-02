@@ -11,8 +11,16 @@ class MessagesViewModel: ObservableObject {
     @Published var previewMessages: [Message] = []
     @Published var contactsAuthorized = false
 
+    // Live "today" thread state (see MessagesViewModel+LiveToday.swift).
+    // todayLoaded distinguishes "sweep not finished" from "no messages today".
+    @Published var todayMessages: [Message] = []
+    @Published var todayLoaded = false
+    var liveTodayWatcher: MessagesDirectoryWatcher?
+    var liveTodayContact: ConsolidatedContact?
+    let todaySweepQueue = DispatchQueue(label: "com.proofbound.textkeep.today-sweep", qos: .userInitiated)
+
     var contactsService = ContactsService()
-    private let dbPath: String
+    let dbPath: String
 
     var selectedConversation: (any Conversation)? {
         guard let id = selectedContactId else { return nil }
@@ -1011,7 +1019,7 @@ class MessagesViewModel: ObservableObject {
     // MARK: - SQLite Column Helpers
 
     /// Returns the TEXT value at `column`, or nil if the value is NULL or empty.
-    private func columnString(_ statement: OpaquePointer?, _ column: Int32) -> String? {
+    func columnString(_ statement: OpaquePointer?, _ column: Int32) -> String? {
         guard sqlite3_column_type(statement, column) != SQLITE_NULL,
               let ptr = sqlite3_column_text(statement, column) else { return nil }
         let value = String(cString: ptr)
@@ -1025,7 +1033,7 @@ class MessagesViewModel: ObservableObject {
     /// databases lack it, and SELECTing a missing column makes `sqlite3_prepare_v2`
     /// fail — which would silently return zero messages. We probe the schema once
     /// per query so the column is only requested when it is actually present.
-    private func hasAssociatedMessageEmojiColumn(_ db: OpaquePointer?) -> Bool {
+    func hasAssociatedMessageEmojiColumn(_ db: OpaquePointer?) -> Bool {
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         guard sqlite3_prepare_v2(db, "PRAGMA table_info(message)", -1, &statement, nil) == SQLITE_OK else {
@@ -1043,7 +1051,7 @@ class MessagesViewModel: ObservableObject {
 
     // MARK: - Message Metadata Formatting
 
-    private func formatMessageWithMetadata(text: String, associatedType: Int32?, groupActionType: Int32?, reactionEmoji: String?) -> String {
+    func formatMessageWithMetadata(text: String, associatedType: Int32?, groupActionType: Int32?, reactionEmoji: String?) -> String {
         // Handle reaction messages (2000-2006+)
         if let type = associatedType, type >= 2000 && type < 3000 {
             // Custom-emoji / sticker tapbacks (2006 and up) carry the sender's own
@@ -1142,7 +1150,7 @@ class MessagesViewModel: ObservableObject {
 
     // MARK: - AttributedBody Text Extraction
 
-    private func extractTextFromAttributedBody(_ data: Data) -> String {
+    func extractTextFromAttributedBody(_ data: Data) -> String {
         // Three-strategy approach to extract text from Apple's typedstream format
 
         // Strategy 1: Try NSKeyedUnarchiver (safest, most reliable)
@@ -1432,7 +1440,7 @@ class MessagesViewModel: ObservableObject {
         return ["mp3", "m4a", "wav", "aac", "caf", "aiff"].contains(ext)
     }
 
-    private func getAttachments(for messageId: Int, db: OpaquePointer?) -> [String] {
+    func getAttachments(for messageId: Int, db: OpaquePointer?) -> [String] {
         let query = """
             SELECT a.filename
             FROM attachment a
