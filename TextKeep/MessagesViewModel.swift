@@ -98,8 +98,9 @@ class MessagesViewModel: ObservableObject {
         var handles: [MessageHandle] = []
 
         while sqlite3_step(statement) == SQLITE_ROW {
+            guard let identifierPtr = sqlite3_column_text(statement, 1) else { continue }
             let id = Int(sqlite3_column_int(statement, 0))
-            let identifier = String(cString: sqlite3_column_text(statement, 1))
+            let identifier = String(cString: identifierPtr)
             handles.append(MessageHandle(id: id, identifier: identifier))
         }
 
@@ -196,8 +197,9 @@ class MessagesViewModel: ObservableObject {
         var participants: [GroupParticipant] = []
 
         while sqlite3_step(statement) == SQLITE_ROW {
+            guard let identifierPtr = sqlite3_column_text(statement, 1) else { continue }
             let handleId = Int(sqlite3_column_int(statement, 0))
-            let identifier = String(cString: sqlite3_column_text(statement, 1))
+            let identifier = String(cString: identifierPtr)
             let displayName = contactsService.getDisplayName(for: identifier)
 
             participants.append(GroupParticipant(
