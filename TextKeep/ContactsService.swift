@@ -73,24 +73,26 @@ class ContactsService: ObservableObject {
         }
     }
 
-    /// Normalizes a phone number by removing all non-digits and standardizing US numbers
-    /// Input: "(123) 456-7890" or "+1-123-456-7890" or "1234567890"
-    /// Output: "11234567890" (11 digits for US numbers)
+    /// Normalizes a phone number to a stable matching key by taking the
+    /// last 9 digits. This makes the same number match regardless of how
+    /// it was stored (with country code, without, with national prefix, etc.).
+    ///
+    /// Examples (all yield "701234567" — same key, same contact):
+    ///   "+46 70 123 45 67"  → "46701234567"   → "701234567"
+    ///   "070 123 45 67"     → "0701234567"    → "701234567"
+    ///   "0046 70 123 45 67" → "0046701234567" → "701234567"
+    ///   "+1 555-701-234-567" → "15557012 34567" → "701234567"
+    ///
+    /// Short numbers (service codes like "112", "1212") are returned as-is.
+    /// This handles iMessage's mix of stored formats across years/devices.
     func normalizePhoneNumber(_ phoneNumber: String) -> String {
-        // Remove all non-digit characters
         let digitsOnly = phoneNumber.filter { $0.isNumber }
 
-        // Handle US numbers
-        if digitsOnly.count == 10 {
-            // 10-digit US number - prepend "1"
-            return "1" + digitsOnly
-        } else if digitsOnly.count == 11 && digitsOnly.hasPrefix("1") {
-            // 11-digit US number starting with 1
-            return digitsOnly
-        }
+        // Short numbers (service codes, short codes) — return whole string.
+        // Fewer than 9 digits means there's nothing to trim.
+        guard digitsOnly.count >= 9 else { return digitsOnly }
 
-        // Return as-is for international numbers or other formats
-        return digitsOnly
+        return String(digitsOnly.suffix(9))
     }
 
     /// Look up a contact by phone number or email

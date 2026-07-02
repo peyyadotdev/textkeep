@@ -10,6 +10,8 @@ class MessagesViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var previewMessages: [Message] = []
     @Published var contactsAuthorized = false
+    @Published var exportProgress: ExportProgress = .idle
+    @Published var conversationSort: ConversationSort = .recent
 
     // Live "today" thread state (see MessagesViewModel+LiveToday.swift).
     // todayLoaded distinguishes "sweep not finished" from "no messages today".
@@ -22,9 +24,43 @@ class MessagesViewModel: ObservableObject {
     var contactsService = ContactsService()
     let dbPath: String
 
+    /// How often the export loop publishes progress to the main thread.
+    /// Higher = less UI overhead, lower = smoother progress bar.
+    private let progressUpdateInterval = 250
+
     var selectedConversation: (any Conversation)? {
         guard let id = selectedContactId else { return nil }
         return conversations.first { $0.id == id }
+    }
+
+    /// Conversations sorted according to `conversationSort`.
+    /// Computed on every access — cheap with O(n log n) on ~hundred items.
+    var sortedConversations: [any Conversation] {
+        let list = conversations
+        switch conversationSort {
+        case .name:
+            return list.sorted { lhs, rhs in
+                let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+                if cmp == .orderedSame { return lhs.id < rhs.id }
+                return cmp == .orderedAscending
+            }
+        case .recent:
+            // Newest first. nil dates sort to the bottom (never-active contacts).
+            // Stable tiebreak on displayName so equal dates don't jitter.
+            return list.sorted { lhs, rhs in
+                switch (lhs.lastMessageDate, rhs.lastMessageDate) {
+                case let (l?, r?):
+                    if l == r {
+                        return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                    }
+                    return l > r
+                case (.some, .none): return true     // dated comes before never-active
+                case (.none, .some): return false
+                case (.none, .none):
+                    return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                }
+            }
+        }
     }
 
     init() {
@@ -57,15 +93,9 @@ class MessagesViewModel: ObservableObject {
             let individuals = self.loadIndividualConversations()
             let groups = self.loadGroupConversations()
 
-            // Merge and sort with stable secondary key
-            var allConversations: [any Conversation] = individuals + groups
-            allConversations.sort { lhs, rhs in
-                let nameComparison = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
-                if nameComparison == .orderedSame {
-                    return lhs.id < rhs.id  // Stable secondary sort
-                }
-                return nameComparison == .orderedAscending
-            }
+            // Sorting is now handled by the `sortedConversations` computed property
+            // so the UI can re-order without a database round-trip.
+            let allConversations: [any Conversation] = individuals + groups
 
             DispatchQueue.main.async {
                 self.conversations = allConversations
@@ -82,16 +112,21 @@ class MessagesViewModel: ObservableObject {
 
         defer { sqlite3_close(db) }
 
-        // Only get handles from 1-on-1 chats (single participant)
+        // Only get handles from 1-on-1 chats (single participant).
+        // Also pull the max(message.date) per handle so we can sort by recency.
+        // LEFT JOIN preserves handles that have no messages (lastMessageDate becomes NULL).
         let query = """
-            SELECT DISTINCT h.ROWID, h.id
+            SELECT h.ROWID, h.id, MAX(m.date) AS last_date
             FROM handle h
             JOIN chat_handle_join chj ON h.ROWID = chj.handle_id
             JOIN chat c ON chj.chat_id = c.ROWID
+            LEFT JOIN chat_message_join cmj ON c.ROWID = cmj.chat_id
+            LEFT JOIN message m ON cmj.message_id = m.ROWID
             WHERE (
                 SELECT COUNT(*) FROM chat_handle_join
                 WHERE chat_id = c.ROWID
             ) = 1
+            GROUP BY h.ROWID, h.id
             ORDER BY h.id
         """
 
@@ -109,7 +144,17 @@ class MessagesViewModel: ObservableObject {
             guard let identifierPtr = sqlite3_column_text(statement, 1) else { continue }
             let id = Int(sqlite3_column_int(statement, 0))
             let identifier = String(cString: identifierPtr)
-            handles.append(MessageHandle(id: id, identifier: identifier))
+
+            // last_date is nanoseconds since Apple epoch (2001-01-01), or NULL.
+            var lastDate: Date? = nil
+            if sqlite3_column_type(statement, 2) != SQLITE_NULL {
+                let nano = sqlite3_column_double(statement, 2)
+                if nano > 0 {
+                    lastDate = Date(timeIntervalSinceReferenceDate: nano / 1_000_000_000)
+                }
+            }
+
+            handles.append(MessageHandle(id: id, identifier: identifier, lastMessageDate: lastDate))
         }
 
         return consolidateHandles(handles)
@@ -124,13 +169,16 @@ class MessagesViewModel: ObservableObject {
 
         defer { sqlite3_close(db) }
 
-        // Get all group chats (multiple participants)
+        // Get all group chats (multiple participants), including the most recent
+        // message timestamp so we can sort by recency.
         let query = """
-            SELECT c.ROWID, c.display_name, c.room_name
+            SELECT c.ROWID, c.display_name, c.room_name, MAX(m.date) AS last_date
             FROM chat c
             JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
+            LEFT JOIN chat_message_join cmj ON c.ROWID = cmj.chat_id
+            LEFT JOIN message m ON cmj.message_id = m.ROWID
             GROUP BY c.ROWID
-            HAVING COUNT(chj.handle_id) > 1
+            HAVING COUNT(DISTINCT chj.handle_id) > 1
             ORDER BY c.ROWID DESC
         """
 
@@ -153,6 +201,15 @@ class MessagesViewModel: ObservableObject {
 
             if displayName.isEmpty, let roomNamePtr = sqlite3_column_text(statement, 2) {
                 displayName = String(cString: roomNamePtr)
+            }
+
+            // Parse last_date (column index 3, may be NULL)
+            var lastDate: Date? = nil
+            if sqlite3_column_type(statement, 3) != SQLITE_NULL {
+                let nano = sqlite3_column_double(statement, 3)
+                if nano > 0 {
+                    lastDate = Date(timeIntervalSinceReferenceDate: nano / 1_000_000_000)
+                }
             }
 
             let participants = loadParticipants(for: chatId, db: db)
@@ -178,7 +235,8 @@ class MessagesViewModel: ObservableObject {
                 id: "group_\(chatId)",
                 chatId: chatId,
                 displayName: displayName,
-                participants: participants
+                participants: participants,
+                lastMessageDate: lastDate
             ))
         }
 
@@ -415,7 +473,8 @@ class MessagesViewModel: ObservableObject {
                     attachments: attachments,
                     senderHandleId: 0,
                     senderIdentifier: nil,
-                    senderName: nil
+                    senderName: nil,
+                    deletionStatus: .none  // preview doesn't query deletion flags
                 ))
             }
 
@@ -579,7 +638,8 @@ class MessagesViewModel: ObservableObject {
                     attachments: attachments,
                     senderHandleId: senderHandleId,
                     senderIdentifier: senderIdentifier,
-                    senderName: senderName
+                    senderName: senderName,
+                    deletionStatus: .none  // preview doesn't query deletion flags
                 ))
             }
 
@@ -592,428 +652,148 @@ class MessagesViewModel: ObservableObject {
         }
     }
 
-    func exportMessages(for conversation: any Conversation, from startDate: Date, to endDate: Date, to url: URL, completion: @escaping (Bool) -> Void) {
-        if conversation.isGroup {
-            exportMessagesForGroup(conversation as! GroupChat, from: startDate, to: endDate, to: url, completion: completion)
-        } else {
-            exportMessagesForContact(conversation as! ConsolidatedContact, from: startDate, to: endDate, to: url, completion: completion)
-        }
-    }
-
-    private func exportMessagesForContact(_ contact: ConsolidatedContact, from startDate: Date, to endDate: Date, to url: URL, completion: @escaping (Bool) -> Void) {
+    func exportMessages(
+        for conversation: any Conversation,
+        from startDate: Date,
+        to endDate: Date,
+        format: ExportFormat,
+        to url: URL,
+        completion: @escaping (Bool) -> Void
+    ) {
         isExporting = true
         errorMessage = nil
+        exportProgress = ExportProgress(processed: 0, total: 0, statusText: "Preparing…")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-
-            var db: OpaquePointer?
-
-            guard sqlite3_open_v2(self.dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-                DispatchQueue.main.async {
-                    self.errorMessage = "Failed to open database"
-                    self.isExporting = false
-                    completion(false)
-                }
-                return
-            }
-
-            defer { sqlite3_close(db) }
-
-            // Convert dates to Apple's CoreData timestamp (seconds since 2001-01-01)
-            let appleEpoch = Date(timeIntervalSinceReferenceDate: 0)
-            let startTimestamp = startDate.timeIntervalSince(appleEpoch) * 1_000_000_000
-            let endTimestamp = endDate.timeIntervalSince(appleEpoch) * 1_000_000_000
-
-            // Build placeholders for all handle IDs
-            let handleIds = contact.handleIds
-            let placeholders = handleIds.map { _ in "?" }.joined(separator: ", ")
-
-            // Only request the custom-tapback emoji column when this schema has it.
-            let hasEmojiColumn = self.hasAssociatedMessageEmojiColumn(db)
-            let emojiColumn = hasEmojiColumn ? ", m.associated_message_emoji" : ""
-            let query = """
-                SELECT DISTINCT m.ROWID, m.text, m.date, m.is_from_me, m.cache_has_attachments, m.attributedBody,
-                    m.associated_message_type, m.group_action_type\(emojiColumn)
-                FROM message m
-                JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
-                JOIN chat c ON cmj.chat_id = c.ROWID
-                JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
-                JOIN handle h ON chj.handle_id = h.ROWID
-                WHERE h.ROWID IN (\(placeholders))
-                AND m.date >= ?
-                AND m.date <= ?
-                ORDER BY m.date ASC
-            """
-
-            var statement: OpaquePointer?
-
-            guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else {
-                DispatchQueue.main.async {
-                    self.errorMessage = "Failed to prepare query"
-                    self.isExporting = false
-                    completion(false)
-                }
-                return
-            }
-
-            defer { sqlite3_finalize(statement) }
-
-            // Bind all handle IDs
-            for (index, handleId) in handleIds.enumerated() {
-                sqlite3_bind_int(statement, Int32(index + 1), Int32(handleId))
-            }
-            // Bind date parameters after handle IDs
-            sqlite3_bind_double(statement, Int32(handleIds.count + 1), startTimestamp)
-            sqlite3_bind_double(statement, Int32(handleIds.count + 2), endTimestamp)
-
-            var messages: [Message] = []
-
-            while sqlite3_step(statement) == SQLITE_ROW {
-                let id = Int(sqlite3_column_int(statement, 0))
-
-                // Read metadata fields
-                let associatedType = sqlite3_column_type(statement, 6) != SQLITE_NULL ?
-                    sqlite3_column_int(statement, 6) : nil
-                let groupActionType = sqlite3_column_type(statement, 7) != SQLITE_NULL ?
-                    sqlite3_column_int(statement, 7) : nil
-                let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 8) : nil
-
-                // Skip removed reactions (3000-3999, e.g. 3006 = removed custom-emoji tapback)
-                if let type = associatedType, type >= 3000 && type < 4000 {
-                    continue
-                }
-
-                var text = ""
-                // Try the text column first
-                if let textPtr = sqlite3_column_text(statement, 1) {
-                    text = String(cString: textPtr)
-                }
-
-                // If text is empty, try to extract from attributedBody (newer macOS)
-                if text.isEmpty {
-                    if let blobPointer = sqlite3_column_blob(statement, 5) {
-                        let blobSize = sqlite3_column_bytes(statement, 5)
-                        let data = Data(bytes: blobPointer, count: Int(blobSize))
-                        text = self.extractTextFromAttributedBody(data)
-                    }
-                }
-
-                // Format with metadata (reactions, group actions)
-                text = self.formatMessageWithMetadata(
-                    text: text,
-                    associatedType: associatedType,
-                    groupActionType: groupActionType,
-                    reactionEmoji: reactionEmoji
-                )
-
-                // Sanitize text
-                text = text
-                    .replacingOccurrences(of: "\0", with: "")
-                    .replacingOccurrences(of: "\u{FFFC}", with: "")
-                    .replacingOccurrences(of: "\u{FFFD}", with: "")
-                    .replacingOccurrences(of: "\u{200B}", with: "")
-                    .replacingOccurrences(of: "\u{200C}", with: "")
-                    .replacingOccurrences(of: "\u{FEFF}", with: "")
-                    // Remove attachment identifiers (at_X_UUID format)
-                    .replacingOccurrences(
-                        of: "at_\\d+_[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}",
-                        with: "",
-                        options: .regularExpression
-                    )
-                    .filter { char in
-                        guard let ascii = char.asciiValue else { return true }
-                        return ascii >= 32 || char == "\n" || char == "\t"
-                    }
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                let dateNano = sqlite3_column_double(statement, 2)
-                let date = Date(timeIntervalSinceReferenceDate: dateNano / 1_000_000_000)
-
-                let isFromMe = sqlite3_column_int(statement, 3) == 1
-                let hasAttachments = sqlite3_column_int(statement, 4) == 1
-
-                var attachments: [String] = []
-                if hasAttachments {
-                    attachments = self.getAttachments(for: id, db: db)
-                }
-
-                // For 1-on-1 chats, sender is implicit
-                messages.append(Message(
-                    id: id,
-                    text: text,
-                    date: date,
-                    isFromMe: isFromMe,
-                    attachments: attachments,
-                    senderHandleId: 0,
-                    senderIdentifier: nil,
-                    senderName: nil
-                ))
-            }
-
-            // Create attachments folder and copy images
-            let attachmentsFolder = url.deletingLastPathComponent().appendingPathComponent("attachments")
-            let copiedAttachments = self.copyAttachments(from: messages, to: attachmentsFolder)
-
-            // Generate markdown with image references
-            let markdown = self.generateMarkdown(conversation: contact, messages: messages, startDate: startDate, endDate: endDate, attachmentMapping: copiedAttachments)
-
             do {
-                try markdown.write(to: url, atomically: true, encoding: .utf8)
+                try self.runStreamingExport(
+                    for: conversation,
+                    from: startDate,
+                    to: endDate,
+                    format: format,
+                    to: url
+                )
                 DispatchQueue.main.async {
                     self.isExporting = false
+                    self.exportProgress = .idle
                     completion(true)
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.errorMessage = "Failed to write file: \(error.localizedDescription)"
+                    self.errorMessage = "Export failed: \(error.localizedDescription)"
                     self.isExporting = false
+                    self.exportProgress = .idle
                     completion(false)
                 }
             }
         }
     }
 
-    private func exportMessagesForGroup(_ group: GroupChat, from startDate: Date, to endDate: Date, to url: URL, completion: @escaping (Bool) -> Void) {
-        isExporting = true
-        errorMessage = nil
+    // MARK: - Streaming Export
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
+    private enum ExportError: LocalizedError {
+        case openDatabaseFailed
+        case prepareStatementFailed(String)
+        case createFileFailed(String)
 
-            var db: OpaquePointer?
-
-            guard sqlite3_open_v2(self.dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
-                DispatchQueue.main.async {
-                    self.errorMessage = "Failed to open database"
-                    self.isExporting = false
-                    completion(false)
-                }
-                return
-            }
-
-            defer { sqlite3_close(db) }
-
-            // Build sender cache for this group
-            var senderCache: [Int: (String, String)] = [:]  // handleId -> (identifier, displayName)
-            for participant in group.participants {
-                senderCache[participant.handleId] = (participant.identifier, participant.displayName)
-            }
-
-            // Convert dates to Apple's CoreData timestamp (seconds since 2001-01-01)
-            let appleEpoch = Date(timeIntervalSinceReferenceDate: 0)
-            let startTimestamp = startDate.timeIntervalSince(appleEpoch) * 1_000_000_000
-            let endTimestamp = endDate.timeIntervalSince(appleEpoch) * 1_000_000_000
-
-            // Only request the custom-tapback emoji column when this schema has it.
-            let hasEmojiColumn = self.hasAssociatedMessageEmojiColumn(db)
-            let emojiColumn = hasEmojiColumn ? ", m.associated_message_emoji" : ""
-            let query = """
-                SELECT DISTINCT m.ROWID, m.text, m.date, m.is_from_me, m.cache_has_attachments,
-                       m.attributedBody, m.handle_id, h.id as sender_identifier,
-                       m.associated_message_type, m.group_action_type\(emojiColumn)
-                FROM message m
-                JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
-                JOIN chat c ON cmj.chat_id = c.ROWID
-                LEFT JOIN handle h ON m.handle_id = h.ROWID
-                WHERE c.ROWID = ?
-                AND m.date >= ?
-                AND m.date <= ?
-                ORDER BY m.date ASC
-            """
-
-            var statement: OpaquePointer?
-
-            guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else {
-                DispatchQueue.main.async {
-                    self.errorMessage = "Failed to prepare query"
-                    self.isExporting = false
-                    completion(false)
-                }
-                return
-            }
-
-            defer { sqlite3_finalize(statement) }
-
-            sqlite3_bind_int(statement, 1, Int32(group.chatId))
-            sqlite3_bind_double(statement, 2, startTimestamp)
-            sqlite3_bind_double(statement, 3, endTimestamp)
-
-            var messages: [Message] = []
-
-            while sqlite3_step(statement) == SQLITE_ROW {
-                let id = Int(sqlite3_column_int(statement, 0))
-
-                // Read metadata fields
-                let associatedType = sqlite3_column_type(statement, 8) != SQLITE_NULL ?
-                    sqlite3_column_int(statement, 8) : nil
-                let groupActionType = sqlite3_column_type(statement, 9) != SQLITE_NULL ?
-                    sqlite3_column_int(statement, 9) : nil
-                let reactionEmoji = hasEmojiColumn ? self.columnString(statement, 10) : nil
-
-                // Skip removed reactions (3000-3999, e.g. 3006 = removed custom-emoji tapback)
-                if let type = associatedType, type >= 3000 && type < 4000 {
-                    continue
-                }
-
-                var text = ""
-                var textFromColumn = ""
-                var textFromBlob = ""
-
-                // Extract from text column
-                if let textPtr = sqlite3_column_text(statement, 1) {
-                    textFromColumn = String(cString: textPtr)
-                }
-
-                // Extract from attributedBody blob
-                if let blobPointer = sqlite3_column_blob(statement, 5) {
-                    let blobSize = sqlite3_column_bytes(statement, 5)
-                    if blobSize > 0 {
-                        let data = Data(bytes: blobPointer, count: Int(blobSize))
-                        textFromBlob = self.extractTextFromAttributedBody(data)
-                    }
-                }
-
-                // Use whichever source is longer (more complete)
-                text = textFromBlob.count > textFromColumn.count ? textFromBlob : textFromColumn
-
-                // Format with metadata (reactions, group actions)
-                text = self.formatMessageWithMetadata(
-                    text: text,
-                    associatedType: associatedType,
-                    groupActionType: groupActionType,
-                    reactionEmoji: reactionEmoji
-                )
-
-                // Sanitize text
-                text = text
-                    .replacingOccurrences(of: "\0", with: "")
-                    .replacingOccurrences(of: "\u{FFFC}", with: "")
-                    .replacingOccurrences(of: "\u{FFFD}", with: "")
-                    .replacingOccurrences(of: "\u{200B}", with: "")
-                    .replacingOccurrences(of: "\u{200C}", with: "")
-                    .replacingOccurrences(of: "\u{FEFF}", with: "")
-                    // Remove attachment identifiers (at_X_UUID format)
-                    .replacingOccurrences(
-                        of: "at_\\d+_[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}",
-                        with: "",
-                        options: .regularExpression
-                    )
-                    .filter { char in
-                        guard let ascii = char.asciiValue else { return true }
-                        return ascii >= 32 || char == "\n" || char == "\t"
-                    }
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                let dateNano = sqlite3_column_double(statement, 2)
-                let date = Date(timeIntervalSinceReferenceDate: dateNano / 1_000_000_000)
-
-                let isFromMe = sqlite3_column_int(statement, 3) == 1
-                let hasAttachments = sqlite3_column_int(statement, 4) == 1
-
-                var attachments: [String] = []
-                if hasAttachments {
-                    attachments = self.getAttachments(for: id, db: db)
-                }
-
-                // Get sender information
-                let senderHandleId = Int(sqlite3_column_int(statement, 6))
-                var senderIdentifier: String? = nil
-                if let identifierPtr = sqlite3_column_text(statement, 7) {
-                    senderIdentifier = String(cString: identifierPtr)
-                }
-
-                // Resolve sender name from cache
-                var senderName: String? = nil
-                if !isFromMe {
-                    if let cached = senderCache[senderHandleId] {
-                        senderName = cached.1  // displayName
-                        if senderIdentifier == nil {
-                            senderIdentifier = cached.0  // identifier
-                        }
-                    } else if let identifier = senderIdentifier {
-                        // Fallback: use identifier as name
-                        senderName = identifier
-                    }
-                }
-
-                messages.append(Message(
-                    id: id,
-                    text: text,
-                    date: date,
-                    isFromMe: isFromMe,
-                    attachments: attachments,
-                    senderHandleId: senderHandleId,
-                    senderIdentifier: senderIdentifier,
-                    senderName: senderName
-                ))
-            }
-
-            // Create attachments folder and copy images
-            let attachmentsFolder = url.deletingLastPathComponent().appendingPathComponent("attachments")
-            let copiedAttachments = self.copyAttachments(from: messages, to: attachmentsFolder)
-
-            // Generate markdown with image references
-            let markdown = self.generateMarkdown(conversation: group, messages: messages, startDate: startDate, endDate: endDate, attachmentMapping: copiedAttachments)
-
-            do {
-                try markdown.write(to: url, atomically: true, encoding: .utf8)
-                DispatchQueue.main.async {
-                    self.isExporting = false
-                    completion(true)
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.errorMessage = "Failed to write file: \(error.localizedDescription)"
-                    self.isExporting = false
-                    completion(false)
-                }
+        var errorDescription: String? {
+            switch self {
+            case .openDatabaseFailed:
+                return "Could not open the Messages database."
+            case .prepareStatementFailed(let detail):
+                return "SQL prepare failed: \(detail)"
+            case .createFileFailed(let path):
+                return "Could not create file at \(path)"
             }
         }
     }
 
-    private func copyAttachments(from messages: [Message], to folder: URL) -> [String: String] {
-        var mapping: [String: String] = [:] // original path -> relative path
+    private func runStreamingExport(
+        for conversation: any Conversation,
+        from startDate: Date,
+        to endDate: Date,
+        format: ExportFormat,
+        to url: URL
+    ) throws {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            throw ExportError.openDatabaseFailed
+        }
+        defer { sqlite3_close(db) }
 
+        let appleEpoch = Date(timeIntervalSinceReferenceDate: 0)
+        let startTimestamp = startDate.timeIntervalSince(appleEpoch) * 1_000_000_000
+        let endTimestamp = endDate.timeIntervalSince(appleEpoch) * 1_000_000_000
+
+        // Phase 1: count total messages so the UI can show "N of M".
+        let total = countMessages(
+            for: conversation,
+            db: db,
+            startTimestamp: startTimestamp,
+            endTimestamp: endTimestamp
+        )
+
+        DispatchQueue.main.async {
+            self.exportProgress = ExportProgress(
+                processed: 0,
+                total: total,
+                statusText: "Found \(total.formatted()) messages"
+            )
+        }
+
+        // Create file and open for writing.
         let fm = FileManager.default
+        if !fm.createFile(atPath: url.path, contents: nil) {
+            throw ExportError.createFileFailed(url.path)
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
 
-        // Collect all attachments
-        var allAttachments: [String] = []
-        for message in messages {
-            allAttachments.append(contentsOf: message.attachments)
+        // Archive attachments into an `attachments/` folder next to the export file.
+        let archiver = AttachmentArchiver(exportFileURL: url)
+
+        // Pick writer for the chosen format.
+        let writer: ExportWriter
+        switch format {
+        case .markdown:
+            writer = MarkdownExportWriter(
+                conversation: conversation,
+                startDate: startDate,
+                endDate: endDate,
+                total: total,
+                archiver: archiver
+            )
+        case .csv:
+            writer = CSVExportWriter(conversation: conversation, archiver: archiver)
         }
 
-        guard !allAttachments.isEmpty else { return mapping }
+        try writer.writeHeader(handle: handle)
 
-        // Create attachments folder
-        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Phase 2: stream messages row-by-row.
+        var processed = 0
+        try streamMessages(
+            for: conversation,
+            db: db,
+            startTimestamp: startTimestamp,
+            endTimestamp: endTimestamp
+        ) { message in
+            try writer.writeMessage(message, handle: handle)
+            processed += 1
 
-        for (index, attachment) in allAttachments.enumerated() {
-            // Expand ~ to home directory
-            let expandedPath = (attachment as NSString).expandingTildeInPath
-            let sourceURL = URL(fileURLWithPath: expandedPath)
-
-            guard fm.fileExists(atPath: expandedPath) else { continue }
-
-            let filename = sourceURL.lastPathComponent
-            let ext = sourceURL.pathExtension.lowercased()
-
-            // Generate unique filename to avoid collisions
-            let uniqueFilename = "\(index + 1)_\(filename)"
-            let destURL = folder.appendingPathComponent(uniqueFilename)
-
-            do {
-                if fm.fileExists(atPath: destURL.path) {
-                    try fm.removeItem(at: destURL)
+            if processed % self.progressUpdateInterval == 0 || processed == total {
+                let snapshot = ExportProgress(
+                    processed: processed,
+                    total: total,
+                    statusText: "Exporting…"
+                )
+                DispatchQueue.main.async {
+                    self.exportProgress = snapshot
                 }
-                try fm.copyItem(at: sourceURL, to: destURL)
-                mapping[attachment] = "attachments/\(uniqueFilename)"
-            } catch {
-                print("Failed to copy attachment: \(error)")
             }
         }
 
-        return mapping
+        try writer.writeFooter(handle: handle, processed: processed)
     }
 
     // MARK: - SQLite Column Helpers
@@ -1048,6 +828,368 @@ class MessagesViewModel: ObservableObject {
         }
         return false
     }
+
+    private func countMessages(
+        for conversation: any Conversation,
+        db: OpaquePointer?,
+        startTimestamp: Double,
+        endTimestamp: Double
+    ) -> Int {
+        if let contact = conversation as? ConsolidatedContact {
+            return countMessagesForContact(contact, db: db, start: startTimestamp, end: endTimestamp)
+        } else if let group = conversation as? GroupChat {
+            return countMessagesForGroup(group, db: db, start: startTimestamp, end: endTimestamp)
+        }
+        return 0
+    }
+
+    private func countMessagesForContact(
+        _ contact: ConsolidatedContact,
+        db: OpaquePointer?,
+        start: Double,
+        end: Double
+    ) -> Int {
+        let handleIds = contact.handleIds
+        guard !handleIds.isEmpty else { return 0 }
+        let placeholders = handleIds.map { _ in "?" }.joined(separator: ", ")
+
+        let query = """
+            SELECT COUNT(DISTINCT m.ROWID)
+            FROM message m
+            JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+            JOIN chat c ON cmj.chat_id = c.ROWID
+            JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
+            JOIN handle h ON chj.handle_id = h.ROWID
+            WHERE h.ROWID IN (\(placeholders))
+            AND m.date >= ?
+            AND m.date <= ?
+            AND (
+                SELECT COUNT(*) FROM chat_handle_join
+                WHERE chat_id = c.ROWID
+            ) = 1
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+
+        for (i, hid) in handleIds.enumerated() {
+            sqlite3_bind_int(stmt, Int32(i + 1), Int32(hid))
+        }
+        sqlite3_bind_double(stmt, Int32(handleIds.count + 1), start)
+        sqlite3_bind_double(stmt, Int32(handleIds.count + 2), end)
+
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+        return 0
+    }
+
+    private func countMessagesForGroup(
+        _ group: GroupChat,
+        db: OpaquePointer?,
+        start: Double,
+        end: Double
+    ) -> Int {
+        let query = """
+            SELECT COUNT(DISTINCT m.ROWID)
+            FROM message m
+            JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+            JOIN chat c ON cmj.chat_id = c.ROWID
+            WHERE c.ROWID = ?
+            AND m.date >= ?
+            AND m.date <= ?
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int(stmt, 1, Int32(group.chatId))
+        sqlite3_bind_double(stmt, 2, start)
+        sqlite3_bind_double(stmt, 3, end)
+
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+        return 0
+    }
+
+    private func streamMessages(
+        for conversation: any Conversation,
+        db: OpaquePointer?,
+        startTimestamp: Double,
+        endTimestamp: Double,
+        handler: (Message) throws -> Void
+    ) throws {
+        if let contact = conversation as? ConsolidatedContact {
+            try streamContactMessages(
+                contact,
+                db: db,
+                start: startTimestamp,
+                end: endTimestamp,
+                handler: handler
+            )
+        } else if let group = conversation as? GroupChat {
+            try streamGroupMessages(
+                group,
+                db: db,
+                start: startTimestamp,
+                end: endTimestamp,
+                handler: handler
+            )
+        }
+    }
+
+    private func streamContactMessages(
+        _ contact: ConsolidatedContact,
+        db: OpaquePointer?,
+        start: Double,
+        end: Double,
+        handler: (Message) throws -> Void
+    ) throws {
+        let handleIds = contact.handleIds
+        guard !handleIds.isEmpty else { return }
+        let placeholders = handleIds.map { _ in "?" }.joined(separator: ", ")
+
+        // Note: restrict to 1-on-1 chats so group messages with this person
+        // do not bleed into the individual export.
+        // Columns 8/9/10 are new: is_empty, date_retracted, is_audio_message —
+        // used to detect deleted/retracted/expired messages so we can flag them
+        // in the export instead of silently dropping them.
+        // The custom-tapback emoji column is appended last (index 11) and only
+        // when this schema has it, so the fixed indices above stay valid.
+        let hasEmojiColumn = hasAssociatedMessageEmojiColumn(db)
+        let emojiColumn = hasEmojiColumn ? ", m.associated_message_emoji" : ""
+        let query = """
+            SELECT DISTINCT m.ROWID, m.text, m.date, m.is_from_me, m.cache_has_attachments,
+                m.attributedBody, m.associated_message_type, m.group_action_type,
+                m.is_empty, m.date_retracted, m.is_audio_message\(emojiColumn)
+            FROM message m
+            JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+            JOIN chat c ON cmj.chat_id = c.ROWID
+            JOIN chat_handle_join chj ON c.ROWID = chj.chat_id
+            JOIN handle h ON chj.handle_id = h.ROWID
+            WHERE h.ROWID IN (\(placeholders))
+            AND m.date >= ?
+            AND m.date <= ?
+            AND (
+                SELECT COUNT(*) FROM chat_handle_join
+                WHERE chat_id = c.ROWID
+            ) = 1
+            ORDER BY m.date ASC
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else {
+            throw ExportError.prepareStatementFailed("contact stream")
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        for (i, hid) in handleIds.enumerated() {
+            sqlite3_bind_int(stmt, Int32(i + 1), Int32(hid))
+        }
+        sqlite3_bind_double(stmt, Int32(handleIds.count + 1), start)
+        sqlite3_bind_double(stmt, Int32(handleIds.count + 2), end)
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let msg = buildContactMessage(from: stmt, db: db, reactionEmojiColumn: hasEmojiColumn ? 11 : nil) else { continue }
+            try handler(msg)
+        }
+    }
+
+    private func streamGroupMessages(
+        _ group: GroupChat,
+        db: OpaquePointer?,
+        start: Double,
+        end: Double,
+        handler: (Message) throws -> Void
+    ) throws {
+        var senderCache: [Int: (String, String)] = [:]
+        for participant in group.participants {
+            senderCache[participant.handleId] = (participant.identifier, participant.displayName)
+        }
+
+        // Columns 10/11/12 are new: is_empty, date_retracted, is_audio_message —
+        // for detecting deletion status in group messages too. The custom-
+        // tapback emoji column is appended last (index 13) only when present.
+        let hasEmojiColumn = hasAssociatedMessageEmojiColumn(db)
+        let emojiColumn = hasEmojiColumn ? ", m.associated_message_emoji" : ""
+        let query = """
+            SELECT DISTINCT m.ROWID, m.text, m.date, m.is_from_me, m.cache_has_attachments,
+                   m.attributedBody, m.handle_id, h.id as sender_identifier,
+                   m.associated_message_type, m.group_action_type,
+                   m.is_empty, m.date_retracted, m.is_audio_message\(emojiColumn)
+            FROM message m
+            JOIN chat_message_join cmj ON m.ROWID = cmj.message_id
+            JOIN chat c ON cmj.chat_id = c.ROWID
+            LEFT JOIN handle h ON m.handle_id = h.ROWID
+            WHERE c.ROWID = ?
+            AND m.date >= ?
+            AND m.date <= ?
+            ORDER BY m.date ASC
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else {
+            throw ExportError.prepareStatementFailed("group stream")
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int(stmt, 1, Int32(group.chatId))
+        sqlite3_bind_double(stmt, 2, start)
+        sqlite3_bind_double(stmt, 3, end)
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let msg = buildGroupMessage(from: stmt, db: db, senderCache: senderCache, reactionEmojiColumn: hasEmojiColumn ? 13 : nil) else { continue }
+            try handler(msg)
+        }
+    }
+
+    /// Determine deletion status from the three flag columns.
+    /// Precedence: retracted > soft-deleted > audio-expired > none.
+    private func deletionStatus(isEmpty: Int32, dateRetracted: Int64, isAudio: Int32) -> DeletionStatus {
+        if dateRetracted > 0 { return .retracted }
+        if isEmpty == 1 && isAudio == 1 { return .audioExpired }
+        if isEmpty == 1 { return .softDeleted }
+        return .none
+    }
+
+    private func buildContactMessage(from stmt: OpaquePointer?, db: OpaquePointer?, reactionEmojiColumn: Int32?) -> Message? {
+        let id = Int(sqlite3_column_int(stmt, 0))
+        let associatedType = sqlite3_column_type(stmt, 6) != SQLITE_NULL
+            ? sqlite3_column_int(stmt, 6) : nil
+        let groupActionType = sqlite3_column_type(stmt, 7) != SQLITE_NULL
+            ? sqlite3_column_int(stmt, 7) : nil
+
+        // Skip removed reactions (3000-3999, e.g. 3006 = removed custom-emoji tapback)
+        if let t = associatedType, t >= 3000 && t < 4000 { return nil }
+
+        // Columns 8/9/10 — deletion flags
+        let isEmpty = sqlite3_column_int(stmt, 8)
+        let dateRetracted = sqlite3_column_int64(stmt, 9)
+        let isAudio = sqlite3_column_int(stmt, 10)
+        let status = deletionStatus(isEmpty: isEmpty, dateRetracted: dateRetracted, isAudio: isAudio)
+
+        let reactionEmoji = reactionEmojiColumn.flatMap { columnString(stmt, $0) }
+        let text = extractText(stmt: stmt, textColumn: 1, blobColumn: 5)
+        let formatted = formatMessageWithMetadata(text: text, associatedType: associatedType, groupActionType: groupActionType, reactionEmoji: reactionEmoji)
+        let clean = sanitize(formatted)
+
+        let dateNano = sqlite3_column_double(stmt, 2)
+        let date = Date(timeIntervalSinceReferenceDate: dateNano / 1_000_000_000)
+        let isFromMe = sqlite3_column_int(stmt, 3) == 1
+        let hasAttachments = sqlite3_column_int(stmt, 4) == 1
+
+        let attachments = hasAttachments ? getAttachments(for: id, db: db) : []
+
+        return Message(
+            id: id, text: clean, date: date, isFromMe: isFromMe,
+            attachments: attachments,
+            senderHandleId: 0, senderIdentifier: nil, senderName: nil,
+            deletionStatus: status
+        )
+    }
+
+    private func buildGroupMessage(
+        from stmt: OpaquePointer?,
+        db: OpaquePointer?,
+        senderCache: [Int: (String, String)],
+        reactionEmojiColumn: Int32?
+    ) -> Message? {
+        let id = Int(sqlite3_column_int(stmt, 0))
+        let associatedType = sqlite3_column_type(stmt, 8) != SQLITE_NULL
+            ? sqlite3_column_int(stmt, 8) : nil
+        let groupActionType = sqlite3_column_type(stmt, 9) != SQLITE_NULL
+            ? sqlite3_column_int(stmt, 9) : nil
+
+        // Skip removed reactions (3000-3999, e.g. 3006 = removed custom-emoji tapback)
+        if let t = associatedType, t >= 3000 && t < 4000 { return nil }
+
+        // Columns 10/11/12 — deletion flags (group query has different layout)
+        let isEmpty = sqlite3_column_int(stmt, 10)
+        let dateRetracted = sqlite3_column_int64(stmt, 11)
+        let isAudio = sqlite3_column_int(stmt, 12)
+        let status = deletionStatus(isEmpty: isEmpty, dateRetracted: dateRetracted, isAudio: isAudio)
+
+        let reactionEmoji = reactionEmojiColumn.flatMap { columnString(stmt, $0) }
+        let text = extractText(stmt: stmt, textColumn: 1, blobColumn: 5)
+        let formatted = formatMessageWithMetadata(text: text, associatedType: associatedType, groupActionType: groupActionType, reactionEmoji: reactionEmoji)
+        let clean = sanitize(formatted)
+
+        let dateNano = sqlite3_column_double(stmt, 2)
+        let date = Date(timeIntervalSinceReferenceDate: dateNano / 1_000_000_000)
+        let isFromMe = sqlite3_column_int(stmt, 3) == 1
+        let hasAttachments = sqlite3_column_int(stmt, 4) == 1
+        let attachments = hasAttachments ? getAttachments(for: id, db: db) : []
+
+        let senderHandleId = Int(sqlite3_column_int(stmt, 6))
+        var senderIdentifier: String? = nil
+        if let p = sqlite3_column_text(stmt, 7) {
+            senderIdentifier = String(cString: p)
+        }
+
+        var senderName: String? = nil
+        if !isFromMe {
+            if let cached = senderCache[senderHandleId] {
+                senderName = cached.1
+                if senderIdentifier == nil { senderIdentifier = cached.0 }
+            } else if let id = senderIdentifier {
+                senderName = id
+            }
+        }
+
+        return Message(
+            id: id, text: clean, date: date, isFromMe: isFromMe,
+            attachments: attachments,
+            senderHandleId: senderHandleId,
+            senderIdentifier: senderIdentifier,
+            senderName: senderName,
+            deletionStatus: status
+        )
+    }
+
+    private func extractText(stmt: OpaquePointer?, textColumn: Int32, blobColumn: Int32) -> String {
+        var fromColumn = ""
+        if let p = sqlite3_column_text(stmt, textColumn) {
+            fromColumn = String(cString: p)
+        }
+        var fromBlob = ""
+        if let blob = sqlite3_column_blob(stmt, blobColumn) {
+            let size = sqlite3_column_bytes(stmt, blobColumn)
+            if size > 0 {
+                let data = Data(bytes: blob, count: Int(size))
+                fromBlob = extractTextFromAttributedBody(data)
+            }
+        }
+        return fromBlob.count > fromColumn.count ? fromBlob : fromColumn
+    }
+
+    private func sanitize(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\u{FFFC}", with: "")
+            .replacingOccurrences(of: "\u{FFFD}", with: "")
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "\u{200C}", with: "")
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            // Convert exotic line breaks to plain \n so CSV/Markdown stays well-formed.
+            .replacingOccurrences(of: "\u{2028}", with: "\n") // Line Separator
+            .replacingOccurrences(of: "\u{2029}", with: "\n") // Paragraph Separator
+            .replacingOccurrences(of: "\u{0085}", with: "\n") // Next Line
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(
+                of: "at_\\d+_[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}",
+                with: "",
+                options: .regularExpression
+            )
+            .filter { char in
+                guard let ascii = char.asciiValue else { return true }
+                return ascii >= 32 || char == "\n" || char == "\t"
+            }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
 
     // MARK: - Message Metadata Formatting
 
@@ -1467,217 +1609,369 @@ class MessagesViewModel: ObservableObject {
 
         return attachments
     }
+}
 
-    private func generateMarkdown(conversation: any Conversation, messages: [Message], startDate: Date, endDate: Date, attachmentMapping: [String: String]) -> String {
-        if conversation.isGroup {
-            return generateGroupMarkdown(conversation as! GroupChat, messages: messages, startDate: startDate, endDate: endDate, attachmentMapping: attachmentMapping)
+// MARK: - Attachment Archiving
+
+func isImageFile(_ path: String) -> Bool {
+    let ext = (path as NSString).pathExtension.lowercased()
+    return ["jpg", "jpeg", "png", "gif", "heic", "heif", "webp", "tiff", "bmp"].contains(ext)
+}
+
+func isVideoFile(_ path: String) -> Bool {
+    let ext = (path as NSString).pathExtension.lowercased()
+    return ["mp4", "mov", "m4v", "avi", "mkv"].contains(ext)
+}
+
+func isAudioFile(_ path: String) -> Bool {
+    let ext = (path as NSString).pathExtension.lowercased()
+    return ["mp3", "m4a", "wav", "aac", "caf", "aiff"].contains(ext)
+}
+
+/// Result of trying to archive one attachment.
+enum ArchivedAttachment {
+    case copied(relativePath: String, filename: String)  // file copied into archive
+    case missing(filename: String)                       // source not on disk (still in iCloud, etc.)
+}
+
+/// Copies attachments into an `attachments/` folder next to the export file.
+/// Designed for streaming use: call `archive(_:)` once per attachment as
+/// messages are processed, so memory stays flat for huge conversations.
+final class AttachmentArchiver {
+    private let folder: URL
+    private let fileManager = FileManager.default
+    private var counter = 0
+    private var folderCreated = false
+    /// Dedup: the same original file referenced by multiple messages is copied once.
+    private var seen: [String: ArchivedAttachment] = [:]
+
+    private(set) var copiedCount = 0
+    private(set) var missingCount = 0
+
+    init(exportFileURL: URL) {
+        self.folder = exportFileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("attachments")
+    }
+
+    func archive(_ originalPath: String) -> ArchivedAttachment {
+        if let cached = seen[originalPath] { return cached }
+
+        let expanded = (originalPath as NSString).expandingTildeInPath
+        let source = URL(fileURLWithPath: expanded)
+        let filename = source.lastPathComponent
+
+        guard fileManager.fileExists(atPath: expanded) else {
+            let result = ArchivedAttachment.missing(filename: filename)
+            seen[originalPath] = result
+            missingCount += 1
+            return result
+        }
+
+        // Create the folder lazily — only if there is at least one real file.
+        if !folderCreated {
+            try? fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            folderCreated = true
+        }
+
+        counter += 1
+        let uniqueName = "\(counter)_\(filename)"
+        let dest = folder.appendingPathComponent(uniqueName)
+
+        do {
+            if fileManager.fileExists(atPath: dest.path) {
+                try fileManager.removeItem(at: dest)
+            }
+            try fileManager.copyItem(at: source, to: dest)
+            let result = ArchivedAttachment.copied(
+                relativePath: "attachments/\(uniqueName)",
+                filename: filename
+            )
+            seen[originalPath] = result
+            copiedCount += 1
+            return result
+        } catch {
+            let result = ArchivedAttachment.missing(filename: filename)
+            seen[originalPath] = result
+            missingCount += 1
+            return result
+        }
+    }
+}
+
+// MARK: - Streaming Export Writers
+
+/// Streaming writer protocol used by the export pipeline.
+/// Implementations write to a FileHandle one message at a time so memory
+/// usage stays flat regardless of conversation size.
+protocol ExportWriter {
+    func writeHeader(handle: FileHandle) throws
+    func writeMessage(_ message: Message, handle: FileHandle) throws
+    func writeFooter(handle: FileHandle, processed: Int) throws
+}
+
+extension FileHandle {
+    fileprivate func writeString(_ string: String) throws {
+        if let data = string.data(using: .utf8) {
+            try self.write(contentsOf: data)
+        }
+    }
+}
+
+/// CSV writer. Produces a row per message with full original attachment paths
+/// (semicolon-separated). Columns are stable and explicit for analysis tools.
+final class CSVExportWriter: ExportWriter {
+    private let conversation: any Conversation
+    private let isGroup: Bool
+    private let archiver: AttachmentArchiver
+
+    /// ISO 8601 with fractional seconds for unambiguous sorting across years.
+    private let isoFormatter: ISO8601DateFormatter
+    private let dateOnlyFormatter: DateFormatter
+    private let timeOnlyFormatter: DateFormatter
+
+    init(conversation: any Conversation, archiver: AttachmentArchiver) {
+        self.conversation = conversation
+        self.isGroup = conversation.isGroup
+        self.archiver = archiver
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.isoFormatter = iso
+
+        let d = DateFormatter()
+        d.locale = Locale(identifier: "en_US_POSIX")
+        d.dateFormat = "yyyy-MM-dd"
+        self.dateOnlyFormatter = d
+
+        let t = DateFormatter()
+        t.locale = Locale(identifier: "en_US_POSIX")
+        t.dateFormat = "HH:mm:ss"
+        self.timeOnlyFormatter = t
+    }
+
+    func writeHeader(handle: FileHandle) throws {
+        let header = [
+            "timestamp_iso",
+            "date",
+            "time",
+            "sender",
+            "sender_identifier",
+            "is_from_me",
+            "conversation",
+            "conversation_type",
+            "message_id",
+            "text",
+            "attachment_count",
+            "attachment_paths",
+            "attachments_missing",
+            "deletion_status"   // "", "soft_deleted", "retracted", or "audio_expired"
+        ].joined(separator: ",") + "\n"
+        try handle.writeString(header)
+    }
+
+    func writeMessage(_ message: Message, handle: FileHandle) throws {
+        let timestamp = isoFormatter.string(from: message.date)
+        let date = dateOnlyFormatter.string(from: message.date)
+        let time = timeOnlyFormatter.string(from: message.date)
+
+        let sender: String
+        if message.isFromMe {
+            sender = "Me"
+        } else if isGroup {
+            sender = message.senderName ?? message.senderIdentifier ?? "Unknown"
         } else {
-            return generateIndividualMarkdown(conversation as! ConsolidatedContact, messages: messages, startDate: startDate, endDate: endDate, attachmentMapping: attachmentMapping)
+            sender = conversation.displayName
         }
+
+        let senderIdentifier = message.isFromMe ? "" : (message.senderIdentifier ?? "")
+        let isFromMe = message.isFromMe ? "1" : "0"
+        let conversationType = isGroup ? "group" : "individual"
+
+        // Copy attachments into the archive folder and record relative paths.
+        var archivedPaths: [String] = []
+        var missingNames: [String] = []
+        for attachment in message.attachments {
+            switch archiver.archive(attachment) {
+            case .copied(let relativePath, _):
+                archivedPaths.append(relativePath)
+            case .missing(let filename):
+                missingNames.append(filename)
+            }
+        }
+
+        let row = [
+            csvEscape(timestamp),
+            csvEscape(date),
+            csvEscape(time),
+            csvEscape(sender),
+            csvEscape(senderIdentifier),
+            csvEscape(isFromMe),
+            csvEscape(conversation.displayName),
+            csvEscape(conversationType),
+            csvEscape(String(message.id)),
+            csvEscape(message.text),
+            csvEscape(String(message.attachments.count)),
+            csvEscape(archivedPaths.joined(separator: ";")),
+            csvEscape(missingNames.joined(separator: ";")),
+            csvEscape(message.deletionStatus.rawValue)
+        ].joined(separator: ",") + "\n"
+
+        try handle.writeString(row)
     }
 
-    private func generateIndividualMarkdown(_ contact: ConsolidatedContact, messages: [Message], startDate: Date, endDate: Date, attachmentMapping: [String: String]) -> String {
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateStyle = .long
-        dateFormatter.timeStyle = .none
-
-        let timeFormatter = DateFormatter()
-        timeFormatter.dateStyle = .none
-        timeFormatter.timeStyle = .short
-
-        let fullFormatter = DateFormatter()
-        fullFormatter.dateStyle = .medium
-        fullFormatter.timeStyle = .short
-
-        let identifiersText = contact.identifiers.joined(separator: ", ")
-
-        var markdown = """
-        # Messages with \(contact.displayName)
-
-        **Contact:** \(identifiersText)
-        **Date Range:** \(dateFormatter.string(from: startDate)) - \(dateFormatter.string(from: endDate))
-        **Total Messages:** \(messages.count)
-        **Exported:** \(fullFormatter.string(from: Date()))
-
-        ---
-
-        """
-
-        var currentDay = ""
-
-        for message in messages {
-            let dayString = dateFormatter.string(from: message.date)
-
-            if dayString != currentDay {
-                currentDay = dayString
-                markdown += "\n## \(dayString)\n\n"
-            }
-
-            let time = timeFormatter.string(from: message.date)
-            let sender = message.isFromMe ? "**Me**" : "**\(contact.displayName)**"
-
-            markdown += "\(time) - \(sender)\n"
-
-            // Sanitize text: remove null characters, object replacement chars, and other control characters
-            let sanitizedText = message.text
-                .replacingOccurrences(of: "\0", with: "")
-                .replacingOccurrences(of: "\u{FFFC}", with: "") // Object Replacement Character (attachment placeholder)
-                .replacingOccurrences(of: "\u{FFFD}", with: "") // Replacement Character
-                .replacingOccurrences(of: "\u{200B}", with: "") // Zero-width space
-                .replacingOccurrences(of: "\u{200C}", with: "") // Zero-width non-joiner
-                // Note: keeping U+200D (zero-width joiner) as it's used in emoji sequences (keep for emoji sequences? removing for now)
-                .replacingOccurrences(of: "\u{FEFF}", with: "") // BOM / Zero-width no-break space
-                .filter { char in
-                    // Keep non-ASCII characters (emoji, etc.) and printable ASCII, plus newlines/tabs
-                    guard let ascii = char.asciiValue else { return true }
-                    return ascii >= 32 || char == "\n" || char == "\t"
-                }
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if !sanitizedText.isEmpty {
-                // Indent message text and handle multi-line
-                let indentedText = sanitizedText.components(separatedBy: "\n").map { "> \($0)" }.joined(separator: "\n")
-                markdown += "\(indentedText)\n"
-            }
-
-            if !message.attachments.isEmpty {
-                for attachment in message.attachments {
-                    let filename = (attachment as NSString).lastPathComponent
-
-                    if let relativePath = attachmentMapping[attachment] {
-                        // URL-encode the path for markdown
-                        let encodedPath = relativePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? relativePath
-
-                        if isImageFile(attachment) {
-                            // Embed image
-                            markdown += "\n![Image: \(filename)](\(encodedPath))\n"
-                        } else if isVideoFile(attachment) {
-                            // Link to video
-                            markdown += "> [Video: \(filename)](\(encodedPath))\n"
-                        } else if isAudioFile(attachment) {
-                            // Link to audio
-                            markdown += "> [Audio: \(filename)](\(encodedPath))\n"
-                        } else {
-                            // Generic file link
-                            markdown += "> [Attachment: \(filename)](\(encodedPath))\n"
-                        }
-                    } else {
-                        // Attachment couldn't be copied
-                        markdown += "> *[Attachment not found: \(filename)]*\n"
-                    }
-                }
-            }
-
-            markdown += "\n"
-        }
-
-        if messages.isEmpty {
-            markdown += "\n*No messages found in the specified date range.*\n"
-        }
-
-        // Add footer
-        markdown += "\n\n***\n\nGenerated with [Proofbound™](https://proofbound.com)\n"
-
-        return markdown
+    func writeFooter(handle: FileHandle, processed: Int) throws {
+        // CSV has no footer.
     }
 
-    private func generateGroupMarkdown(_ group: GroupChat, messages: [Message], startDate: Date, endDate: Date, attachmentMapping: [String: String]) -> String {
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateStyle = .long
-        dateFormatter.timeStyle = .none
+    /// RFC 4180 escaping: quote if the value contains quote, comma, or newline;
+    /// double up any embedded quotes.
+    private func csvEscape(_ value: String) -> String {
+        if value.contains("\"") || value.contains(",") || value.contains("\n") || value.contains("\r") {
+            let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
+            return "\"\(escaped)\""
+        }
+        return value
+    }
+}
 
-        let timeFormatter = DateFormatter()
-        timeFormatter.dateStyle = .none
-        timeFormatter.timeStyle = .short
+/// Markdown writer — preserves the previous output format but emits it via
+/// streaming writes so memory stays flat.
+final class MarkdownExportWriter: ExportWriter {
+    private let conversation: any Conversation
+    private let startDate: Date
+    private let endDate: Date
+    private let total: Int
+    private let archiver: AttachmentArchiver
 
-        let fullFormatter = DateFormatter()
-        fullFormatter.dateStyle = .medium
-        fullFormatter.timeStyle = .short
+    private let dayFormatter: DateFormatter
+    private let timeFormatter: DateFormatter
+    private let exportedFormatter: DateFormatter
 
-        // Build participants list with identifiers
-        let participantsText = group.participants
-            .map { "\($0.displayName) (\($0.identifier))" }
-            .joined(separator: ", ")
+    private var currentDay = ""
 
-        var markdown = """
-        # Group Chat: \(group.displayName)
+    init(conversation: any Conversation, startDate: Date, endDate: Date, total: Int, archiver: AttachmentArchiver) {
+        self.conversation = conversation
+        self.startDate = startDate
+        self.endDate = endDate
+        self.total = total
+        self.archiver = archiver
 
-        **Participants:** \(participantsText)
-        **Date Range:** \(dateFormatter.string(from: startDate)) - \(dateFormatter.string(from: endDate))
-        **Total Messages:** \(messages.count)
-        **Exported:** \(fullFormatter.string(from: Date()))
+        let d = DateFormatter()
+        d.dateStyle = .long
+        d.timeStyle = .none
+        self.dayFormatter = d
 
-        ---
+        let t = DateFormatter()
+        t.dateStyle = .none
+        t.timeStyle = .short
+        self.timeFormatter = t
 
-        """
+        let e = DateFormatter()
+        e.dateStyle = .medium
+        e.timeStyle = .short
+        self.exportedFormatter = e
+    }
 
-        var currentDay = ""
+    func writeHeader(handle: FileHandle) throws {
+        let title: String
+        let metaLines: [String]
 
-        for message in messages {
-            let dayString = dateFormatter.string(from: message.date)
-
-            if dayString != currentDay {
-                currentDay = dayString
-                markdown += "\n## \(dayString)\n\n"
-            }
-
-            let time = timeFormatter.string(from: message.date)
-            // For group messages, always show the sender name
-            let sender = message.isFromMe ? "**Me**" : "**\(message.senderName ?? "Unknown")**"
-
-            markdown += "\(time) - \(sender)\n"
-
-            // Sanitize text
-            let sanitizedText = message.text
-                .replacingOccurrences(of: "\0", with: "")
-                .replacingOccurrences(of: "\u{FFFC}", with: "")
-                .replacingOccurrences(of: "\u{FFFD}", with: "")
-                .replacingOccurrences(of: "\u{200B}", with: "")
-                .replacingOccurrences(of: "\u{200C}", with: "")
-                .replacingOccurrences(of: "\u{FEFF}", with: "")
-                .filter { char in
-                    guard let ascii = char.asciiValue else { return true }
-                    return ascii >= 32 || char == "\n" || char == "\t"
-                }
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-
-            if !sanitizedText.isEmpty {
-                let indentedText = sanitizedText.components(separatedBy: "\n").map { "> \($0)" }.joined(separator: "\n")
-                markdown += "\(indentedText)\n"
-            }
-
-            if !message.attachments.isEmpty {
-                for attachment in message.attachments {
-                    let filename = (attachment as NSString).lastPathComponent
-
-                    if let relativePath = attachmentMapping[attachment] {
-                        let encodedPath = relativePath.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? relativePath
-
-                        if isImageFile(attachment) {
-                            markdown += "\n![Image: \(filename)](\(encodedPath))\n"
-                        } else if isVideoFile(attachment) {
-                            markdown += "> [Video: \(filename)](\(encodedPath))\n"
-                        } else if isAudioFile(attachment) {
-                            markdown += "> [Audio: \(filename)](\(encodedPath))\n"
-                        } else {
-                            markdown += "> [Attachment: \(filename)](\(encodedPath))\n"
-                        }
-                    } else {
-                        markdown += "> *[Attachment not found: \(filename)]*\n"
-                    }
-                }
-            }
-
-            markdown += "\n"
+        if let group = conversation as? GroupChat {
+            title = "# Group Chat: \(group.displayName)"
+            let participants = group.participants
+                .map { "\($0.displayName) (\($0.identifier))" }
+                .joined(separator: ", ")
+            metaLines = [
+                "**Participants:** \(participants)",
+                "**Date Range:** \(dayFormatter.string(from: startDate)) - \(dayFormatter.string(from: endDate))",
+                "**Total Messages:** \(total)",
+                "**Exported:** \(exportedFormatter.string(from: Date()))"
+            ]
+        } else if let contact = conversation as? ConsolidatedContact {
+            title = "# Messages with \(contact.displayName)"
+            metaLines = [
+                "**Contact:** \(contact.identifiers.joined(separator: ", "))",
+                "**Date Range:** \(dayFormatter.string(from: startDate)) - \(dayFormatter.string(from: endDate))",
+                "**Total Messages:** \(total)",
+                "**Exported:** \(exportedFormatter.string(from: Date()))"
+            ]
+        } else {
+            title = "# Messages"
+            metaLines = []
         }
 
-        if messages.isEmpty {
-            markdown += "\n*No messages found in the specified date range.*\n"
+        var header = title + "\n\n"
+        header += metaLines.joined(separator: "\n")
+        header += "\n\n---\n\n"
+        try handle.writeString(header)
+    }
+
+    func writeMessage(_ message: Message, handle: FileHandle) throws {
+        let dayString = dayFormatter.string(from: message.date)
+        if dayString != currentDay {
+            currentDay = dayString
+            try handle.writeString("\n## \(dayString)\n\n")
         }
 
-        // Add footer
-        markdown += "\n\n***\n\nGenerated with [Proofbound™](https://proofbound.com)\n"
+        let time = timeFormatter.string(from: message.date)
+        let sender: String
+        if message.isFromMe {
+            sender = "**Me**"
+        } else if conversation.isGroup {
+            sender = "**\(message.senderName ?? "Unknown")**"
+        } else {
+            sender = "**\(conversation.displayName)**"
+        }
 
-        return markdown
+        var block = "\(time) - \(sender)\n"
+
+        // Deleted/retracted messages: show a placeholder so the user can
+        // see WHERE in the conversation something was removed, even though
+        // the actual text is gone forever.
+        if message.deletionStatus.isDeleted {
+            block += "> *[\(message.deletionStatus.markdownLabel)]*\n\n"
+            try handle.writeString(block)
+            return
+        }
+
+        if !message.text.isEmpty {
+            let indented = message.text
+                .components(separatedBy: "\n")
+                .map { "> \($0)" }
+                .joined(separator: "\n")
+            block += "\(indented)\n"
+        }
+
+        for attachment in message.attachments {
+            switch archiver.archive(attachment) {
+            case .copied(let relativePath, let filename):
+                let encoded = relativePath
+                    .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? relativePath
+                if isImageFile(filename) {
+                    block += "\n![Image: \(filename)](\(encoded))\n"
+                } else if isVideoFile(filename) {
+                    block += "> [Video: \(filename)](\(encoded))\n"
+                } else if isAudioFile(filename) {
+                    block += "> [Audio: \(filename)](\(encoded))\n"
+                } else {
+                    block += "> [Attachment: \(filename)](\(encoded))\n"
+                }
+            case .missing(let filename):
+                block += "> *[Attachment not found: \(filename)]*\n"
+            }
+        }
+
+        block += "\n"
+        try handle.writeString(block)
+    }
+
+    func writeFooter(handle: FileHandle, processed: Int) throws {
+        var footer = ""
+        if processed == 0 {
+            footer += "\n*No messages found in the specified date range.*\n"
+        }
+        footer += "\n\n***\n\nGenerated with [Proofbound™](https://proofbound.com)\n"
+        try handle.writeString(footer)
     }
 }

@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var searchText = ""
     @State private var startDate = Calendar.current.date(from: DateComponents(year: 2025, month: 1, day: 1))!
     @State private var endDate = Date()
+    @State private var exportFormat: ExportFormat = .markdown
     @State private var showExportSuccess = false
     @State private var exportedPath = ""
     @State private var showHelp = false
@@ -21,10 +22,12 @@ struct ContentView: View {
     @State private var previewMode: MessagePreviewMode = .recent
 
     var filteredConversations: [any Conversation] {
+        // Pull from the sorted view so changing the Picker re-orders the list immediately.
+        let base = viewModel.sortedConversations
         if searchText.isEmpty {
-            return viewModel.conversations
+            return base
         }
-        return viewModel.conversations.filter { conversation in
+        return base.filter { conversation in
             conversation.displayName.localizedCaseInsensitiveContains(searchText) ||
             conversation.participantNames.contains { $0.localizedCaseInsensitiveContains(searchText) }
         }
@@ -88,17 +91,38 @@ struct ContentView: View {
                         TextField("Search contacts...", text: $searchText)
                             .textFieldStyle(.roundedBorder)
                             .font(.custom("Inter-Regular", size: 13))
-                            .padding(8)
+                            .padding(.horizontal, 8)
+                            .padding(.top, 8)
+
+                        // Sort picker — binds straight to the view model, so changing
+                        // it re-evaluates `filteredConversations` immediately.
+                        HStack(spacing: 6) {
+                            Text("Sort:")
+                                .font(.custom("Inter-Regular", size: 11))
+                                .foregroundColor(.secondary)
+                            Picker("", selection: $viewModel.conversationSort) {
+                                ForEach(ConversationSort.allCases) { sort in
+                                    Text(sort.displayName).tag(sort)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
 
                         List(selection: $viewModel.selectedContactId) {
                             ForEach(filteredConversations, id: \.id) { conversation in
-                                ConversationRow(conversation: conversation)
-                                    .tag(conversation.id)
+                                ConversationRow(
+                                    conversation: conversation,
+                                    showDate: viewModel.conversationSort == .recent
+                                )
+                                .tag(conversation.id)
                             }
                         }
                         .listStyle(.inset)
                     }
-                    .frame(minWidth: 200, maxWidth: 250)
+                    .frame(minWidth: 220, maxWidth: 280)
 
                     // Right: Export options
                     VStack(spacing: 16) {
@@ -335,28 +359,7 @@ struct ContentView: View {
 
             Divider()
 
-            // Export button
-            VStack(spacing: 12) {
-                Button(action: exportMessages) {
-                    Label("Export to Markdown", systemImage: "square.and.arrow.up")
-                        .font(.custom("Inter-Medium", size: 14))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-
-                if viewModel.isExporting {
-                    ProgressView()
-                        .scaleEffect(0.8)
-                }
-
-                if let error = viewModel.errorMessage {
-                    Text(error)
-                        .font(.custom("Inter-Regular", size: 12))
-                        .foregroundColor(.red)
-                }
-            }
-            .padding()
+            exportPanel
 
             Spacer()
         }
@@ -437,31 +440,75 @@ struct ContentView: View {
 
             Divider()
 
-            // Export button
-            VStack(spacing: 12) {
-                Button(action: exportMessages) {
-                    Label("Export to Markdown", systemImage: "square.and.arrow.up")
-                        .font(.custom("Inter-Medium", size: 14))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-
-                if viewModel.isExporting {
-                    ProgressView()
-                        .scaleEffect(0.8)
-                }
-
-                if let error = viewModel.errorMessage {
-                    Text(error)
-                        .font(.custom("Inter-Regular", size: 12))
-                        .foregroundColor(.red)
-                }
-            }
-            .padding()
+            exportPanel
 
             Spacer()
         }
+    }
+
+    /// Shared format picker + export button + progress UI.
+    /// Used by both individualDetailView and groupDetailView.
+    @ViewBuilder
+    var exportPanel: some View {
+        VStack(spacing: 12) {
+            // Format picker
+            HStack {
+                Text("Format:")
+                    .font(.custom("Inter-Regular", size: 13))
+                Picker("", selection: $exportFormat) {
+                    ForEach(ExportFormat.allCases) { format in
+                        Text(format.displayName).tag(format)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(viewModel.isExporting)
+            }
+            .padding(.horizontal)
+
+            Button(action: exportMessages) {
+                Label(
+                    viewModel.isExporting ? "Exporting…" : "Export to \(exportFormat == .csv ? "CSV" : "Markdown")",
+                    systemImage: "square.and.arrow.up"
+                )
+                .font(.custom("Inter-Medium", size: 14))
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(viewModel.isExporting)
+
+            if viewModel.isExporting {
+                progressView
+            }
+
+            if let error = viewModel.errorMessage {
+                Text(error)
+                    .font(.custom("Inter-Regular", size: 12))
+                    .foregroundColor(.red)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            }
+        }
+        .padding()
+    }
+
+    @ViewBuilder
+    var progressView: some View {
+        let progress = viewModel.exportProgress
+        VStack(spacing: 6) {
+            if progress.total > 0 {
+                ProgressView(value: progress.fraction)
+                Text("\(progress.processed.formatted()) of \(progress.total.formatted()) messages")
+                    .font(.custom("Inter-Regular", size: 11))
+                    .foregroundColor(.secondary)
+            } else {
+                ProgressView()
+                Text(progress.statusText.isEmpty ? "Preparing…" : progress.statusText)
+                    .font(.custom("Inter-Regular", size: 11))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.horizontal)
     }
 
     func exportMessages() {
@@ -469,11 +516,17 @@ struct ContentView: View {
 
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.text]
-        panel.nameFieldStringValue = "\(conversation.displayName) - Messages.md"
+        panel.nameFieldStringValue = "\(conversation.displayName) - Messages.\(exportFormat.fileExtension)"
 
         panel.begin { response in
             if response == .OK, let url = panel.url {
-                viewModel.exportMessages(for: conversation, from: startDate, to: endDate, to: url) { success in
+                viewModel.exportMessages(
+                    for: conversation,
+                    from: startDate,
+                    to: endDate,
+                    format: exportFormat,
+                    to: url
+                ) { success in
                     if success {
                         exportedPath = url.path
                         showExportSuccess = true
@@ -513,6 +566,29 @@ struct ContentView: View {
 
 struct ConversationRow: View {
     let conversation: any Conversation
+    var showDate: Bool = false
+
+    /// Compact, context-aware date formatter.
+    /// - Today  → "14:32"
+    /// - This year → "12 Mar"
+    /// - Older → "Mar 2018"
+    private func formatRecency(_ date: Date) -> String {
+        let cal = Calendar.current
+        let now = Date()
+        let df = DateFormatter()
+        df.locale = Locale.current
+
+        if cal.isDateInToday(date) {
+            df.dateFormat = "HH:mm"
+        } else if cal.isDateInYesterday(date) {
+            return "Yesterday"
+        } else if cal.component(.year, from: date) == cal.component(.year, from: now) {
+            df.dateFormat = "d MMM"
+        } else {
+            df.dateFormat = "MMM yyyy"
+        }
+        return df.string(from: date)
+    }
 
     var body: some View {
         HStack {
@@ -527,9 +603,18 @@ struct ConversationRow: View {
                     .foregroundColor(contact.contactIdentifier != nil ? .accentColor : .secondary)
             }
 
-            VStack(alignment: .leading) {
-                Text(conversation.displayName)
-                    .font(.custom("Inter-Medium", size: 13))
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(conversation.displayName)
+                        .font(.custom("Inter-Medium", size: 13))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if showDate, let date = conversation.lastMessageDate {
+                        Text(formatRecency(date))
+                            .font(.custom("Inter-Regular", size: 10))
+                            .foregroundColor(.secondary)
+                    }
+                }
 
                 if conversation.isGroup {
                     Text("\(conversation.participantCount) participants")
@@ -545,6 +630,7 @@ struct ConversationRow: View {
                         Text(contact.identifiers.first ?? "")
                             .font(.custom("Inter-Regular", size: 11))
                             .foregroundColor(.secondary)
+                            .lineLimit(1)
                     }
                 }
             }

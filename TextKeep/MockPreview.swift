@@ -7,49 +7,49 @@ extension ConsolidatedContact {
         ConsolidatedContact(
             id: "1",
             displayName: "Sarah Johnson",
-            handles: [MessageHandle(id: 1, identifier: "+1 (555) 123-4567")],
+            handles: [MessageHandle(id: 1, identifier: "+1 (555) 123-4567", lastMessageDate: nil)],
             contactIdentifier: "CNContact:1"
         ),
         ConsolidatedContact(
             id: "2",
             displayName: "Mike Chen",
-            handles: [MessageHandle(id: 2, identifier: "+1 (555) 987-6543")],
+            handles: [MessageHandle(id: 2, identifier: "+1 (555) 987-6543", lastMessageDate: nil)],
             contactIdentifier: "CNContact:2"
         ),
         ConsolidatedContact(
             id: "3",
             displayName: "+1 (555) 246-8101",
-            handles: [MessageHandle(id: 3, identifier: "+1 (555) 246-8101")],
+            handles: [MessageHandle(id: 3, identifier: "+1 (555) 246-8101", lastMessageDate: nil)],
             contactIdentifier: nil
         ),
         ConsolidatedContact(
             id: "4",
             displayName: "Emma Rodriguez",
-            handles: [MessageHandle(id: 4, identifier: "+1 (555) 555-0123")],
+            handles: [MessageHandle(id: 4, identifier: "+1 (555) 555-0123", lastMessageDate: nil)],
             contactIdentifier: "CNContact:4"
         ),
         ConsolidatedContact(
             id: "5",
             displayName: "Alex Thompson",
-            handles: [MessageHandle(id: 5, identifier: "+1 (555) 777-9999")],
+            handles: [MessageHandle(id: 5, identifier: "+1 (555) 777-9999", lastMessageDate: nil)],
             contactIdentifier: "CNContact:5"
         ),
         ConsolidatedContact(
             id: "6",
             displayName: "Lisa Park",
-            handles: [MessageHandle(id: 6, identifier: "+1 (555) 321-7654")],
+            handles: [MessageHandle(id: 6, identifier: "+1 (555) 321-7654", lastMessageDate: nil)],
             contactIdentifier: "CNContact:6"
         ),
         ConsolidatedContact(
             id: "7",
             displayName: "David Kim",
-            handles: [MessageHandle(id: 7, identifier: "+1 (555) 888-4321")],
+            handles: [MessageHandle(id: 7, identifier: "+1 (555) 888-4321", lastMessageDate: nil)],
             contactIdentifier: "CNContact:7"
         ),
         ConsolidatedContact(
             id: "8",
             displayName: "Rachel Green",
-            handles: [MessageHandle(id: 8, identifier: "+1 (555) 456-7890")],
+            handles: [MessageHandle(id: 8, identifier: "+1 (555) 456-7890", lastMessageDate: nil)],
             contactIdentifier: "CNContact:8"
         )
     ]
@@ -65,7 +65,8 @@ extension Message {
             attachments: [],
             senderHandleId: 3,
             senderIdentifier: "+1 (555) 246-8101",
-            senderName: "+1 (555) 246-8101"
+            senderName: "+1 (555) 246-8101",
+            deletionStatus: .none
         ),
         Message(
             id: 2,
@@ -75,7 +76,8 @@ extension Message {
             attachments: [],
             senderHandleId: 0,
             senderIdentifier: nil,
-            senderName: nil
+            senderName: nil,
+            deletionStatus: .none
         ),
         Message(
             id: 3,
@@ -85,7 +87,8 @@ extension Message {
             attachments: [],
             senderHandleId: 3,
             senderIdentifier: "+1 (555) 246-8101",
-            senderName: "+1 (555) 246-8101"
+            senderName: "+1 (555) 246-8101",
+            deletionStatus: .none
         ),
         Message(
             id: 4,
@@ -95,7 +98,8 @@ extension Message {
             attachments: ["photo1.jpg", "photo2.jpg"],
             senderHandleId: 0,
             senderIdentifier: nil,
-            senderName: nil
+            senderName: nil,
+            deletionStatus: .none
         ),
         Message(
             id: 5,
@@ -105,7 +109,8 @@ extension Message {
             attachments: [],
             senderHandleId: 3,
             senderIdentifier: "+1 (555) 246-8101",
-            senderName: "+1 (555) 246-8101"
+            senderName: "+1 (555) 246-8101",
+            deletionStatus: .none
         )
     ]
 }
