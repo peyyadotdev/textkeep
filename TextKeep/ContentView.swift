@@ -18,6 +18,8 @@ struct ContentView: View {
     private let privacyURL = URL(string: "https://app.proofbound.com/privacy")!
     private let termsURL = URL(string: "https://app.proofbound.com/terms")!
 
+    @State private var previewMode: MessagePreviewMode = .recent
+
     var filteredConversations: [any Conversation] {
         if searchText.isEmpty {
             return viewModel.conversations
@@ -154,6 +156,26 @@ struct ContentView: View {
             } else {
                 viewModel.previewMessages = []
             }
+            syncLiveTodaySession()
+        }
+        .onChange(of: previewMode) { _ in
+            syncLiveTodaySession()
+        }
+        .onDisappear {
+            viewModel.stopLiveToday()
+        }
+    }
+
+    /// The live today-session runs exactly when a 1:1 conversation is
+    /// selected and the preview is in Today mode; any other combination
+    /// tears the watcher down.
+    private func syncLiveTodaySession() {
+        if previewMode == .today,
+           let conversation = viewModel.selectedConversation,
+           let contact = conversation as? ConsolidatedContact {
+            viewModel.startLiveToday(for: contact)
+        } else {
+            viewModel.stopLiveToday()
         }
     }
 
@@ -256,12 +278,29 @@ struct ContentView: View {
 
             Divider()
 
-            // Recent messages preview
+            // Messages preview: static recent snapshot, or live today thread
             VStack(alignment: .leading, spacing: 8) {
-                Text("Recent Messages")
-                    .font(.custom("Inter-SemiBold", size: 15))
+                HStack {
+                    Text(previewMode == .today ? "Today" : "Recent Messages")
+                        .font(.custom("Inter-SemiBold", size: 15))
+                    Spacer()
+                    Picker("", selection: $previewMode) {
+                        Text("Recent").tag(MessagePreviewMode.recent)
+                        Text("Today").tag(MessagePreviewMode.today)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                }
 
-                if viewModel.previewMessages.isEmpty {
+                if previewMode == .today {
+                    TodayThreadView(
+                        messages: viewModel.todayMessages,
+                        contactName: contact.displayName,
+                        loaded: viewModel.todayLoaded
+                    )
+                    .frame(maxHeight: 320)
+                } else if viewModel.previewMessages.isEmpty {
                     Text("Loading...")
                         .font(.custom("Inter-Regular", size: 12))
                         .foregroundColor(.secondary)
@@ -512,6 +551,13 @@ struct ConversationRow: View {
         }
         .padding(.vertical, 2)
     }
+}
+
+/// Which preview the 1:1 detail pane shows: the static recent snapshot or the
+/// live today thread.
+enum MessagePreviewMode {
+    case recent
+    case today
 }
 
 struct MessagePreviewRow: View {

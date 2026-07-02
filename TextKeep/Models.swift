@@ -91,7 +91,7 @@ struct GroupParticipant: Identifiable {
     let displayName: String           // From ContactsService
 }
 
-struct Message: Identifiable {
+struct Message: Identifiable, Equatable {
     let id: Int                       // message.ROWID
     let text: String
     let date: Date
@@ -100,4 +100,14 @@ struct Message: Identifiable {
     let senderHandleId: Int           // message.handle_id
     let senderIdentifier: String?     // handle.id (phone/email)
     let senderName: String?           // Resolved via ContactsService
+
+    // Read-status fields (populated by the live "today" path; default to
+    // "no information" so existing call sites are unaffected). These change
+    // via UPDATEs to the same ROWID, so `id` stays stable across transitions
+    // and Equatable is what lets SwiftUI re-render just the affected row.
+    var service: String? = nil        // message.service: "iMessage" / "SMS"
+    var isRead: Bool = false          // message.is_read
+    var dateRead: Date? = nil         // message.date_read (nil = never/unknown)
+    var isDelivered: Bool = false     // message.is_delivered
+    var dateDelivered: Date? = nil    // message.date_delivered
 }
