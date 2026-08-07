@@ -21,15 +21,19 @@ extension MessagesViewModel {
         (dbPath as NSString).deletingLastPathComponent
     }
 
-    /// Starts (or restarts) the live session for `contact`. Main thread only.
-    func startLiveToday(for contact: ConsolidatedContact) {
+    /// Starts (or restarts) the live thread for `contact` on the given day.
+    /// `day` is normalized to its start; pass today for the live inbox, or an
+    /// earlier day to browse history. Main thread only.
+    func startLiveToday(for contact: ConsolidatedContact, day: Date) {
         stopLiveToday()
+        let dayStart = Calendar.current.startOfDay(for: day)
         liveTodayContact = contact
+        liveTodayDay = dayStart
         todayLoaded = false
         todayMessages = []
 
         let sweep: () -> Void = { [weak self] in
-            self?.sweepToday(for: contact)
+            self?.sweepToday(for: contact, day: dayStart)
         }
         let watcher = MessagesDirectoryWatcher(directory: messagesDirectoryPath) { [weak self] in
             self?.todaySweepQueue.async(execute: sweep)
@@ -46,11 +50,30 @@ extension MessagesViewModel {
         liveTodayWatcher?.stop()
         liveTodayWatcher = nil
         liveTodayContact = nil
+        liveTodayDay = nil
     }
 
-    /// Runs on `todaySweepQueue`. Reads today's messages for the 1:1 thread
+    /// Starts the always-on conversation-list watcher (idempotent). Reloads
+    /// the list whenever the Messages directory changes, so a sync that lands
+    /// after launch shows up without a restart. Main thread only.
+    func startConversationsAutoRefresh() {
+        guard hasAccess, conversationsWatcher == nil else { return }
+        let watcher = MessagesDirectoryWatcher(directory: messagesDirectoryPath) { [weak self] in
+            self?.loadAllConversations()
+        }
+        conversationsWatcher = watcher
+        watcher.start()
+    }
+
+    /// Main thread only.
+    func stopConversationsAutoRefresh() {
+        conversationsWatcher?.stop()
+        conversationsWatcher = nil
+    }
+
+    /// Runs on `todaySweepQueue`. Reads `day`'s messages for the 1:1 thread
     /// and publishes them if anything changed.
-    private func sweepToday(for contact: ConsolidatedContact) {
+    private func sweepToday(for contact: ConsolidatedContact, day dayStart: Date) {
         let handleIds = contact.handleIds
         guard !handleIds.isEmpty else { return }
 
@@ -60,8 +83,7 @@ extension MessagesViewModel {
         // Day bounds computed in Swift and bound as parameters: SQLite's
         // strftime('%s', ..., 'localtime', 'start of day') silently treats
         // the local wall-clock as UTC, which shifts the boundary by the UTC
-        // offset. Recomputing per sweep also rolls the window over midnight.
-        let dayStart = Calendar.current.startOfDay(for: Date())
+        // offset. `dayStart` is already normalized by startLiveToday.
         guard let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart) else { return }
 
         let placeholders = handleIds.map { _ in "?" }.joined(separator: ", ")
@@ -149,8 +171,10 @@ extension MessagesViewModel {
             let isFromMe = sqlite3_column_int(statement, 3) == 1
 
             var attachments: [String] = []
+            var imagePreviewPaths: [String] = []
             if sqlite3_column_int(statement, 4) == 1 {
                 attachments = self.getAttachments(for: id, db: db)
+                imagePreviewPaths = self.displayableImagePaths(for: id, db: db)
             }
 
             var service: String?
@@ -171,7 +195,8 @@ extension MessagesViewModel {
                 isRead: sqlite3_column_int(statement, 9) == 1,
                 dateRead: MessageDatabase.date(fromAppleTimestamp: sqlite3_column_double(statement, 10)),
                 isDelivered: sqlite3_column_int(statement, 11) == 1,
-                dateDelivered: MessageDatabase.date(fromAppleTimestamp: sqlite3_column_double(statement, 12))
+                dateDelivered: MessageDatabase.date(fromAppleTimestamp: sqlite3_column_double(statement, 12)),
+                imagePreviewPaths: imagePreviewPaths
             ))
         }
 
@@ -182,8 +207,10 @@ extension MessagesViewModel {
 
         let result = messages
         DispatchQueue.main.async {
-            // A sweep for a deselected contact must not clobber the UI.
-            guard self.liveTodayContact?.id == contact.id else { return }
+            // A sweep for a deselected contact or a day the user has since
+            // paged away from must not clobber the UI.
+            guard self.liveTodayContact?.id == contact.id,
+                  self.liveTodayDay == dayStart else { return }
             if !self.todayLoaded {
                 self.todayLoaded = true
             }

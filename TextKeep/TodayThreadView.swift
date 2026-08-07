@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Live view of today's messages in a 1:1 conversation, chronological, with
@@ -14,7 +15,7 @@ struct TodayThreadView: View {
                 .font(.custom("Inter-Regular", size: 12))
                 .foregroundColor(.secondary)
         } else if messages.isEmpty {
-            Text("No messages today")
+            Text("No messages")
                 .font(.custom("Inter-Regular", size: 12))
                 .foregroundColor(.secondary)
         } else {
@@ -88,6 +89,8 @@ struct TodayMessageRow: View {
                 }
 
                 if !message.attachments.isEmpty {
+                    AttachmentImageThumbnails(imagePaths: message.imagePreviewPaths)
+
                     HStack(spacing: 4) {
                         Image(systemName: "paperclip")
                             .font(.custom("Inter-Regular", size: 10))
@@ -103,6 +106,55 @@ struct TodayMessageRow: View {
         .padding(8)
         .background(message.isFromMe ? Color.blue.opacity(0.1) : Color.green.opacity(0.1))
         .cornerRadius(8)
+    }
+}
+
+/// Shows image attachments that resolved to a readable file — the original, or
+/// Messages' cached preview when the original has been offloaded to iCloud.
+/// Attachments with neither stay represented by the count below the strip.
+struct AttachmentImageThumbnails: View {
+    /// Already resolved by `displayableImagePaths(for:db:)`; not filtered by
+    /// extension here, since cached previews are `.ktx` (Apple ATX) files.
+    let imagePaths: [String]
+    var width: CGFloat = 112
+    var height: CGFloat = 84
+
+    var body: some View {
+        if !imagePaths.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(imagePaths.enumerated()), id: \.offset) { _, path in
+                        AttachmentImageThumbnail(path: path, width: width, height: height)
+                    }
+                }
+            }
+            .frame(height: height)
+        }
+    }
+}
+
+private struct AttachmentImageThumbnail: View {
+    let path: String
+    let width: CGFloat
+    let height: CGFloat
+
+    private var image: NSImage? {
+        guard let url = attachmentFileURL(for: path),
+              FileManager.default.isReadableFile(atPath: url.path) else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
+    }
+
+    var body: some View {
+        if let image {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: width, height: height)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .help((path as NSString).lastPathComponent)
+        }
     }
 }
 

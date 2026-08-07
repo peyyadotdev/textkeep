@@ -31,6 +31,7 @@
 		A11111110000000000000052 /* MessagesWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000052 /* MessagesWatcher.swift */; };
 		A11111110000000000000053 /* MessagesViewModel+LiveToday.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000053 /* MessagesViewModel+LiveToday.swift */; };
 		A11111110000000000000054 /* TodayThreadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000054 /* TodayThreadView.swift */; };
+		A11111110000000000000055 /* AttachmentPreviewCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000055 /* AttachmentPreviewCache.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -58,6 +59,7 @@
 		A10000000000000000000052 /* MessagesWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessagesWatcher.swift; sourceTree = "<group>"; };
 		A10000000000000000000053 /* MessagesViewModel+LiveToday.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MessagesViewModel+LiveToday.swift"; sourceTree = "<group>"; };
 		A10000000000000000000054 /* TodayThreadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayThreadView.swift; sourceTree = "<group>"; };
+		A10000000000000000000055 /* AttachmentPreviewCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AttachmentPreviewCache.swift; sourceTree = "<group>"; };
 		A10000000000000000000100 /* TextKeep.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TextKeep.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		FE8B85222F2D7E4300193028 /* MockPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockPreview.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -100,6 +102,7 @@
 				A10000000000000000000051 /* MessageDatabase.swift */,
 				A10000000000000000000052 /* MessagesWatcher.swift */,
 				A10000000000000000000054 /* TodayThreadView.swift */,
+				A10000000000000000000055 /* AttachmentPreviewCache.swift */,
 				A10000000000000000000040 /* UpdateChecker.swift */,
 				A10000000000000000000007 /* ContactsService.swift */,
 				A13333330000000000000006 /* Extensions */,
@@ -234,6 +237,7 @@
 				A11111110000000000000051 /* MessageDatabase.swift in Sources */,
 				A11111110000000000000052 /* MessagesWatcher.swift in Sources */,
 				A11111110000000000000054 /* TodayThreadView.swift in Sources */,
+				A11111110000000000000055 /* AttachmentPreviewCache.swift in Sources */,
 				A11111110000000000000040 /* UpdateChecker.swift in Sources */,
 				A11111110000000000000041 /* Bundle+Version.swift in Sources */,
 				A11111110000000000000006 /* ContactsService.swift in Sources */,
