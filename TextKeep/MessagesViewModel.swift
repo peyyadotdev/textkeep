@@ -19,7 +19,13 @@ class MessagesViewModel: ObservableObject {
     @Published var todayLoaded = false
     var liveTodayWatcher: MessagesDirectoryWatcher?
     var liveTodayContact: ConsolidatedContact?
+    var liveTodayDay: Date?   // start-of-day currently shown by the live thread
     let todaySweepQueue = DispatchQueue(label: "com.proofbound.textkeep.today-sweep", qos: .userInitiated)
+
+    // Always-on watcher that keeps the conversation list fresh — e.g. when a
+    // post-login iMessage sync populates chat.db after the app is already open
+    // (see MessagesViewModel+LiveToday.swift).
+    var conversationsWatcher: MessagesDirectoryWatcher?
 
     var contactsService = ContactsService()
     let dbPath: String
@@ -74,6 +80,9 @@ class MessagesViewModel: ObservableObject {
         contactsAuthorized = contactsService.authorizationStatus == .authorized
 
         if hasAccess {
+            // Keep the list live from now on — the initial post-login sync
+            // often lands after this point.
+            startConversationsAutoRefresh()
             // Request contacts access and then load
             Task {
                 _ = await contactsService.requestAccess()
@@ -86,7 +95,7 @@ class MessagesViewModel: ObservableObject {
         }
     }
 
-    private func loadAllConversations() {
+    func loadAllConversations() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
@@ -460,8 +469,10 @@ class MessagesViewModel: ObservableObject {
                 let hasAttachments = sqlite3_column_int(statement, 4) == 1
 
                 var attachments: [String] = []
+                var imagePreviewPaths: [String] = []
                 if hasAttachments {
                     attachments = self.getAttachments(for: id, db: db)
+                    imagePreviewPaths = self.displayableImagePaths(for: id, db: db)
                 }
 
                 // For 1-on-1 chats, sender is implicit (always 0)
@@ -474,7 +485,8 @@ class MessagesViewModel: ObservableObject {
                     senderHandleId: 0,
                     senderIdentifier: nil,
                     senderName: nil,
-                    deletionStatus: .none  // preview doesn't query deletion flags
+                    deletionStatus: .none,  // preview doesn't query deletion flags
+                    imagePreviewPaths: imagePreviewPaths
                 ))
             }
 
@@ -605,8 +617,10 @@ class MessagesViewModel: ObservableObject {
                 let hasAttachments = sqlite3_column_int(statement, 4) == 1
 
                 var attachments: [String] = []
+                var imagePreviewPaths: [String] = []
                 if hasAttachments {
                     attachments = self.getAttachments(for: id, db: db)
+                    imagePreviewPaths = self.displayableImagePaths(for: id, db: db)
                 }
 
                 // Get sender information
@@ -639,7 +653,8 @@ class MessagesViewModel: ObservableObject {
                     senderHandleId: senderHandleId,
                     senderIdentifier: senderIdentifier,
                     senderName: senderName,
-                    deletionStatus: .none  // preview doesn't query deletion flags
+                    deletionStatus: .none,  // preview doesn't query deletion flags
+                    imagePreviewPaths: imagePreviewPaths
                 ))
             }
 
@@ -751,7 +766,10 @@ class MessagesViewModel: ObservableObject {
         defer { try? handle.close() }
 
         // Archive attachments into an `attachments/` folder next to the export file.
-        let archiver = AttachmentArchiver(exportFileURL: url)
+        let archiver = AttachmentArchiver(
+            exportFileURL: url,
+            previewResolver: AttachmentPreviewResolver(db: db)
+        )
 
         // Pick writer for the chosen format.
         let writer: ExportWriter
@@ -1582,6 +1600,60 @@ class MessagesViewModel: ObservableObject {
         return ["mp3", "m4a", "wav", "aac", "caf", "aiff"].contains(ext)
     }
 
+    /// Image attachments for a message resolved to something that can actually
+    /// be rendered: the original file while it is still on disk, otherwise the
+    /// thumbnail Messages keeps in its own preview cache (which survives an
+    /// iCloud offload). Attachments with neither are omitted — the row's
+    /// attachment count still reports them.
+    func displayableImagePaths(for messageId: Int, db: OpaquePointer?) -> [String] {
+        let query = """
+            SELECT a.filename, a.original_guid, a.guid
+            FROM attachment a
+            JOIN message_attachment_join maj ON a.ROWID = maj.attachment_id
+            WHERE maj.message_id = ? AND a.mime_type LIKE 'image/%'
+        """
+
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else {
+            return []
+        }
+
+        defer { sqlite3_finalize(statement) }
+
+        sqlite3_bind_int(statement, 1, Int32(messageId))
+
+        var paths: [String] = []
+
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let filenamePtr = sqlite3_column_text(statement, 0) {
+                let filename = String(cString: filenamePtr)
+                if let url = attachmentFileURL(for: filename),
+                   FileManager.default.isReadableFile(atPath: url.path) {
+                    paths.append(url.path)
+                    continue
+                }
+            }
+
+            // Original is gone (offloaded/purged) — fall back to the preview,
+            // which is keyed by original_guid rather than guid.
+            var guids: [String] = []
+            if let originalPtr = sqlite3_column_text(statement, 1) {
+                guids.append(String(cString: originalPtr))
+            }
+            if let guidPtr = sqlite3_column_text(statement, 2) {
+                guids.append(String(cString: guidPtr))
+            }
+            for guid in guids {
+                if let preview = AttachmentPreviewCache.shared.previewURL(forOriginalGUID: guid) {
+                    paths.append(preview.path)
+                    break
+                }
+            }
+        }
+
+        return paths
+    }
+
     func getAttachments(for messageId: Int, db: OpaquePointer?) -> [String] {
         let query = """
             SELECT a.filename
@@ -1628,10 +1700,25 @@ func isAudioFile(_ path: String) -> Bool {
     return ["mp3", "m4a", "wav", "aac", "caf", "aiff"].contains(ext)
 }
 
+/// Resolves the filename stored in Messages' attachment table to a local file
+/// URL. Most records use `~/Library/...`, while some macOS versions store a
+/// percent-encoded `file://` URL instead.
+func attachmentFileURL(for originalPath: String) -> URL? {
+    let expandedPath = (originalPath as NSString).expandingTildeInPath
+    guard !expandedPath.isEmpty else { return nil }
+
+    if let url = URL(string: expandedPath), url.isFileURL {
+        return url.standardizedFileURL
+    }
+
+    return URL(fileURLWithPath: expandedPath).standardizedFileURL
+}
+
 /// Result of trying to archive one attachment.
 enum ArchivedAttachment {
     case copied(relativePath: String, filename: String)  // file copied into archive
     case missing(filename: String)                       // source not on disk (still in iCloud, etc.)
+    case skipped                                         // app chrome, deliberately left out
 }
 
 /// Copies attachments into an `attachments/` folder next to the export file.
@@ -1644,48 +1731,140 @@ final class AttachmentArchiver {
     private var folderCreated = false
     /// Dedup: the same original file referenced by multiple messages is copied once.
     private var seen: [String: ArchivedAttachment] = [:]
+    /// Supplies Messages' cached thumbnail when the original has been offloaded.
+    private let previewResolver: AttachmentPreviewResolver?
 
     private(set) var copiedCount = 0
     private(set) var missingCount = 0
+    /// Of `copiedCount`, how many are previews rather than originals.
+    private(set) var previewCount = 0
 
-    init(exportFileURL: URL) {
+    init(exportFileURL: URL, previewResolver: AttachmentPreviewResolver? = nil) {
         self.folder = exportFileURL
             .deletingLastPathComponent()
             .appendingPathComponent("attachments")
+        self.previewResolver = previewResolver
     }
 
-    func archive(_ originalPath: String) -> ArchivedAttachment {
+    /// `sentAt` is the message's own timestamp; exported files are stamped with
+    /// it so they don't all look like they were created on export day. When the
+    /// same attachment appears in several messages it keeps the first one's
+    /// date, matching the dedup behaviour.
+    func archive(_ originalPath: String, sentAt: Date? = nil) -> ArchivedAttachment {
         if let cached = seen[originalPath] { return cached }
 
-        let expanded = (originalPath as NSString).expandingTildeInPath
-        let source = URL(fileURLWithPath: expanded)
+        guard let source = attachmentFileURL(for: originalPath) else {
+            let result = ArchivedAttachment.missing(filename: "Unknown attachment")
+            seen[originalPath] = result
+            missingCount += 1
+            return result
+        }
         let filename = source.lastPathComponent
 
-        guard fileManager.fileExists(atPath: expanded) else {
+        // Restore the original export contract: as soon as an export contains
+        // an attachment reference, create its sibling `attachments/` folder.
+        // This lets a user see that the export has media even when iCloud has
+        // not made a particular original available locally yet.
+        if !folderCreated {
+            do {
+                try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+                folderCreated = true
+            } catch {
+                let result = ArchivedAttachment.missing(filename: filename)
+                seen[originalPath] = result
+                missingCount += 1
+                return result
+            }
+        }
+
+        guard fileManager.fileExists(atPath: source.path) else {
+            // Original offloaded to iCloud. Messages usually still holds a
+            // thumbnail for it — export that rather than nothing, clearly
+            // named so it is never mistaken for the full-size original.
+            if let preview = previewResolver?.previewURL(forOriginalPath: originalPath) {
+                counter += 1
+                // No spaces or parentheses: Markdown ends a link URL at the
+                // first ")", so a parenthesised name silently breaks the embed.
+                let stem = (filename as NSString).deletingPathExtension
+                let uniqueName = "\(counter)_\(stem)-preview.jpg"
+                let dest = folder.appendingPathComponent(uniqueName)
+                try? fileManager.removeItem(at: dest)
+
+                if AttachmentPreviewCache.writeJPEG(from: preview, to: dest, sentAt: sentAt) {
+                    if let sentAt {
+                        AttachmentPreviewCache.stampFileDates(at: dest, sentAt: sentAt)
+                    }
+                    // Report the exported name, extension last — the writers
+                    // decide image vs video vs generic from this string, and a
+                    // trailing "(preview)" would hide the .jpg from them.
+                    let result = ArchivedAttachment.copied(
+                        relativePath: "attachments/\(uniqueName)",
+                        filename: "\(stem)-preview.jpg"
+                    )
+                    seen[originalPath] = result
+                    copiedCount += 1
+                    previewCount += 1
+                    return result
+                }
+            }
+
             let result = ArchivedAttachment.missing(filename: filename)
             seen[originalPath] = result
             missingCount += 1
             return result
         }
 
-        // Create the folder lazily — only if there is at least one real file.
-        if !folderCreated {
-            try? fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-            folderCreated = true
+        // iMessage app extensions store everything as `.pluginPayloadAttachment`
+        // with no mime type, so only the bytes say what it is. Leave the app's
+        // own icons out, and give real artwork the extension it should have had
+        // — otherwise the export fills up with files nothing can open.
+        var exportName = filename
+        if source.pathExtension == "pluginPayloadAttachment" {
+            switch AttachmentPreviewCache.inspectPayload(at: source) {
+            case .chrome:
+                seen[originalPath] = .skipped
+                return .skipped
+            case .image(let fileExtension):
+                exportName = "\((filename as NSString).deletingPathExtension).\(fileExtension)"
+            case .other:
+                break
+            }
+        }
+
+        // HEIC is the sender's real photo but renders nowhere outside Apple's
+        // apps, so it is re-encoded as JPEG with all its metadata intact.
+        let transcodeToJPEG = AttachmentPreviewCache.needsTranscodingToJPEG(
+            (exportName as NSString).pathExtension
+        )
+        if transcodeToJPEG {
+            exportName = "\((exportName as NSString).deletingPathExtension).jpg"
         }
 
         counter += 1
-        let uniqueName = "\(counter)_\(filename)"
+        let uniqueName = "\(counter)_\(exportName)"
         let dest = folder.appendingPathComponent(uniqueName)
 
         do {
             if fileManager.fileExists(atPath: dest.path) {
                 try fileManager.removeItem(at: dest)
             }
-            try fileManager.copyItem(at: source, to: dest)
+            if transcodeToJPEG {
+                guard AttachmentPreviewCache.transcodeToJPEG(from: source, to: dest) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            } else {
+                try fileManager.copyItem(at: source, to: dest)
+            }
+            // Only the copy's file dates — the original's own EXIF is left
+            // exactly as the sender wrote it.
+            if let sentAt {
+                AttachmentPreviewCache.stampFileDates(at: dest, sentAt: sentAt)
+            }
+            // Report the corrected name, so the writers' image/video checks
+            // see the real type rather than the meaningless payload extension.
             let result = ArchivedAttachment.copied(
                 relativePath: "attachments/\(uniqueName)",
-                filename: filename
+                filename: exportName
             )
             seen[originalPath] = result
             copiedCount += 1
@@ -1792,11 +1971,13 @@ final class CSVExportWriter: ExportWriter {
         var archivedPaths: [String] = []
         var missingNames: [String] = []
         for attachment in message.attachments {
-            switch archiver.archive(attachment) {
+            switch archiver.archive(attachment, sentAt: message.date) {
             case .copied(let relativePath, _):
                 archivedPaths.append(relativePath)
             case .missing(let filename):
                 missingNames.append(filename)
+            case .skipped:
+                break
             }
         }
 
@@ -1931,6 +2112,11 @@ final class MarkdownExportWriter: ExportWriter {
         // the actual text is gone forever.
         if message.deletionStatus.isDeleted {
             block += "> *[\(message.deletionStatus.markdownLabel)]*\n\n"
+            // A deleted/retracted text body must not hide an attachment that
+            // still exists locally. The previous exporter always archived such
+            // files, so preserve that behaviour in the streaming exporter.
+            appendAttachments(message.attachments, sentAt: message.date, to: &block)
+            block += "\n"
             try handle.writeString(block)
             return
         }
@@ -1943,11 +2129,26 @@ final class MarkdownExportWriter: ExportWriter {
             block += "\(indented)\n"
         }
 
-        for attachment in message.attachments {
-            switch archiver.archive(attachment) {
+        appendAttachments(message.attachments, sentAt: message.date, to: &block)
+
+        block += "\n"
+        try handle.writeString(block)
+    }
+
+    /// Markdown terminates a link URL at the first unescaped ")", so
+    /// parentheses must be percent-encoded even though they are legal in paths.
+    private static let markdownPathAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "()")
+        return allowed
+    }()
+
+    private func appendAttachments(_ attachments: [String], sentAt: Date, to block: inout String) {
+        for attachment in attachments {
+            switch archiver.archive(attachment, sentAt: sentAt) {
             case .copied(let relativePath, let filename):
                 let encoded = relativePath
-                    .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? relativePath
+                    .addingPercentEncoding(withAllowedCharacters: Self.markdownPathAllowed) ?? relativePath
                 if isImageFile(filename) {
                     block += "\n![Image: \(filename)](\(encoded))\n"
                 } else if isVideoFile(filename) {
@@ -1959,11 +2160,10 @@ final class MarkdownExportWriter: ExportWriter {
                 }
             case .missing(let filename):
                 block += "> *[Attachment not found: \(filename)]*\n"
+            case .skipped:
+                break
             }
         }
-
-        block += "\n"
-        try handle.writeString(block)
     }
 
     func writeFooter(handle: FileHandle, processed: Int) throws {

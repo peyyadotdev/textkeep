@@ -161,6 +161,12 @@ struct Message: Identifiable, Equatable {
     var dateRead: Date? = nil         // message.date_read (nil = never/unknown)
     var isDelivered: Bool = false     // message.is_delivered
     var dateDelivered: Date? = nil    // message.date_delivered
+
+    /// Image attachments already resolved to a readable file — the original if
+    /// it is still on disk, otherwise Messages' own cached preview (which
+    /// survives an iCloud offload). Populated by the live thread; export paths
+    /// keep using `attachments`.
+    var imagePreviewPaths: [String] = []
 }
 
 /// Output format for exported conversations.
